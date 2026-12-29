@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import configparser
+import os
+from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
-from typing import Any
+from typing import Any, Optional
 
 from lanpulse.config import AppConfig
 
@@ -62,12 +67,16 @@ def launch_ssh(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     if not term:
         return False, "no supported terminal emulator found"
     target = _ssh_target(peer, cfg)
+    try:
+        extra_args = shlex.split(cfg.ssh_extra_args or "")
+    except ValueError:
+        extra_args = ["-X"]
     base = term.split()[0].rsplit("/", 1)[-1]
     if base == "gnome-terminal":
-        return _spawn([term, "--", "ssh", target])
+        return _spawn([term, "--", "ssh", *extra_args, target])
     if base in ("konsole", "xfce4-terminal", "alacritty", "xterm"):
-        return _spawn([term, "-e", "ssh", target])
-    return _spawn([term, "-e", "ssh", target])
+        return _spawn([term, "-e", "ssh", *extra_args, target])
+    return _spawn([term, "-e", "ssh", *extra_args, target])
 
 
 def launch_files(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
@@ -84,6 +93,97 @@ def launch_files(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     return _spawn([fm, share_url])
 
 
+def _remmina_search_dirs() -> list[Path]:
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"))
+    return [
+        data_home / "remmina",
+        Path(os.path.expanduser("~/.var/app/org.remmina.Remmina/data/remmina")),
+    ]
+
+
+def _find_saved_remmina_profile(
+    ip: str,
+    name: str = "",
+    protocol: str = "RDP",
+    search_dirs: Optional[list[Path]] = None,
+) -> Optional[Path]:
+    """Return the first saved Remmina profile matching IP/name and protocol."""
+    ip_low = ip.strip().lower()
+    name_low = name.strip().lower()
+    proto_up = protocol.strip().upper()
+    accepted_servers = {ip_low}
+    if proto_up == "RDP":
+        accepted_servers.add(f"{ip_low}:3389")
+
+    for directory in search_dirs if search_dirs is not None else _remmina_search_dirs():
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.remmina")):
+            parser = configparser.ConfigParser(interpolation=None)
+            try:
+                parser.read(path, encoding="utf-8")
+            except (configparser.Error, OSError):
+                continue
+            if not parser.has_section("remmina"):
+                continue
+            sec = parser["remmina"]
+            if sec.get("protocol", "").strip().upper() != proto_up:
+                continue
+            server_val = sec.get("server", "").strip().lower()
+            if server_val in accepted_servers:
+                return path
+            if name_low and server_val == name_low:
+                return path
+    return None
+
+
+def _write_generated_remmina_profile(
+    peer: dict[str, Any],
+    cfg: AppConfig,
+    cache_dir: Optional[Path] = None,
+) -> Path:
+    """Write a crisp KDE/Wayland-friendly .remmina RDP profile and return its path."""
+    base_cache = (
+        cache_dir
+        if cache_dir is not None
+        else Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
+        / "lanpulse"
+        / "remmina"
+    )
+    base_cache.mkdir(parents=True, exist_ok=True)
+    raw_id = str(peer.get("id") or peer.get("ip") or "host")
+    safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw_id)
+    profile_path = base_cache / f"{safe_id}.remmina"
+
+    display_name = str(peer.get("display_name") or peer.get("name") or peer.get("ip") or "RDP Host")
+    ip = str(peer.get("ip") or "")
+    username = str(peer.get("ssh_user") or cfg.default_ssh_user or "").strip()
+    colordepth = int(cfg.remmina_colordepth or 65)
+
+    content = (
+        "[remmina]\n"
+        f"name={display_name}\n"
+        "protocol=RDP\n"
+        f"server={ip}\n"
+        f"username={username}\n"
+        f"colordepth={colordepth}\n"
+        "quality=2\n"
+        "viewmode=1\n"
+        "scale=1\n"
+        "smart_sizing=1\n"
+        "dynamic_resolution_update=1\n"
+        "disableclipboard=0\n"
+        "disable_smooth_scaling=0\n"
+        "cert_ignore=1\n"
+    )
+    profile_path.write_text(content, encoding="utf-8")
+    try:
+        os.chmod(profile_path, 0o600)
+    except OSError:
+        pass
+    return profile_path
+
+
 def launch_rdp(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     ip = str(peer.get("ip") or "")
     if not ip:
@@ -91,11 +191,13 @@ def launch_rdp(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     client = detect_rdp_client(cfg)
     if not client:
         return False, "no supported RDP/VNC client found"
-    url = f"rdp://{ip}"
     base = client.split()[0].rsplit("/", 1)[-1]
     if base == "remmina":
-        return _spawn([client, "-c", url])
-    return _spawn([client, url])
+        host_name = str(peer.get("name") or "")
+        saved = _find_saved_remmina_profile(ip, host_name, protocol="RDP")
+        profile = saved if saved is not None else _write_generated_remmina_profile(peer, cfg)
+        return _spawn([client, "-c", str(profile)])
+    return _spawn([client, f"rdp://{ip}"])
 
 
 def launch_vnc(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:

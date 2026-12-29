@@ -22,6 +22,7 @@ from lanpulse import (
     WAKING_TIMEOUT_SEC,
 )
 from lanpulse.config import AppConfig, PeerStore, load_effective_secret
+from lanpulse.identify import IdentificationResult, get_default_gateway, identify_host
 from lanpulse.netinfo import (
     get_broadcast_addresses,
     get_local_host_info,
@@ -74,7 +75,20 @@ class PeerRecord:
     share_url: str = ""
     pinned: bool = False
     muted: bool = False
+    hidden: bool = False
     is_self: bool = False
+    vendor: str = ""
+    device_type: str = ""
+    open_ports: list[int] = field(default_factory=list)
+    http_title: str = ""
+    http_server: str = ""
+    ssh_banner: str = ""
+    netbios_name: str = ""
+    mdns_name: str = ""
+    rdns_name: str = ""
+    web_url: str = ""
+    randomized_mac: bool = False
+    identified_at: float = 0.0
 
     @property
     def display_name(self) -> str:
@@ -113,6 +127,19 @@ class PeerRecord:
             "share_url": self.share_url,
             "pinned": self.pinned,
             "muted": self.muted,
+            "hidden": self.hidden,
+            "vendor": self.vendor,
+            "device_type": self.device_type,
+            "open_ports": self.open_ports,
+            "http_title": self.http_title,
+            "http_server": self.http_server,
+            "ssh_banner": self.ssh_banner,
+            "netbios_name": self.netbios_name,
+            "mdns_name": self.mdns_name,
+            "rdns_name": self.rdns_name,
+            "web_url": self.web_url,
+            "randomized_mac": self.randomized_mac,
+            "identified_at": self.identified_at,
         }
 
     @classmethod
@@ -140,6 +167,19 @@ class PeerRecord:
             share_url=str(raw.get("share_url") or ""),
             pinned=bool(raw.get("pinned", False)),
             muted=bool(raw.get("muted", False)),
+            hidden=bool(raw.get("hidden", False)),
+            vendor=str(raw.get("vendor") or ""),
+            device_type=str(raw.get("device_type") or ""),
+            open_ports=[int(p) for p in (raw.get("open_ports") or [])],
+            http_title=str(raw.get("http_title") or ""),
+            http_server=str(raw.get("http_server") or ""),
+            ssh_banner=str(raw.get("ssh_banner") or ""),
+            netbios_name=str(raw.get("netbios_name") or ""),
+            mdns_name=str(raw.get("mdns_name") or ""),
+            rdns_name=str(raw.get("rdns_name") or ""),
+            web_url=str(raw.get("web_url") or ""),
+            randomized_mac=bool(raw.get("randomized_mac", False)),
+            identified_at=float(raw.get("identified_at") or 0.0),
         )
 
 
@@ -281,12 +321,24 @@ class LanPulseMonitor:
         return load_effective_secret(self.config)
 
     def reload_config(self, new_config: AppConfig) -> None:
+        old_secret = self.effective_secret()
         with self._lock:
             self.config = new_config
-            # Update paired flags only on next verified packet or for self
+            new_secret = self.effective_secret()
             if self.self_id in self._peers:
-                self._peers[self.self_id].paired = bool(self.effective_secret())
+                self._peers[self.self_id].paired = bool(new_secret)
+            if old_secret != new_secret:
+                for p in self._peers.values():
+                    if not p.is_self:
+                        p.paired = False
         self._emit_changed()
+        # Trigger immediate DISCOVER so paired peers re-authenticate right away
+        if not self.client_mode and self._threads:
+            threading.Thread(
+                target=lambda: self.trigger_discovery(sweep_subnet=False),
+                daemon=True,
+                name="lanpulse-rediscover",
+            ).start()
 
     def _persist_now(self) -> None:
         with self._lock:
@@ -565,7 +617,11 @@ class LanPulseMonitor:
         if self._dirty_persist and (self._clock() - self._last_persist > 10.0):
             self._persist_now()
 
-    def list_peers(self, include_self: Optional[bool] = None) -> list[dict[str, Any]]:
+    def list_peers(
+        self,
+        include_self: Optional[bool] = None,
+        include_hidden: bool = False,
+    ) -> list[dict[str, Any]]:
         now = self._clock()
         if self.client_mode:
             with self._lock:
@@ -584,7 +640,9 @@ class LanPulseMonitor:
         }
         with self._lock:
             items = [
-                p for p in self._peers.values() if show_self or not p.is_self
+                p
+                for p in self._peers.values()
+                if (show_self or not p.is_self) and (include_hidden or not p.hidden)
             ]
             items.sort(
                 key=lambda p: (
@@ -613,8 +671,12 @@ class LanPulseMonitor:
             "rebooting": 0,
             "off": 0,
             "offline": 0,
+            "hidden": 0,
         }
-        for p in self.list_peers():
+        for p in self.list_peers(include_hidden=True):
+            if p.get("hidden"):
+                counts["hidden"] += 1
+                continue
             counts["total"] += 1
             st = str(p["state"])
             if st in counts:
@@ -749,7 +811,7 @@ class LanPulseMonitor:
                 with ThreadPoolExecutor(max_workers=24) as pool:
                     list(pool.map(lambda ip: self._ping_fn(ip), hosts[:254]))
 
-        imported = 0
+        imported_ids: list[str] = []
         now = self._clock()
         local_mac = str(self.local_info.get("mac") or "").lower()
         neighbors = self._arp_fn()
@@ -779,12 +841,99 @@ class LanPulseMonitor:
                     last_seen=now,
                 )
                 known_macs.add(mac)
-                imported += 1
+                imported_ids.append(pid)
 
-        if imported:
+        if imported_ids:
             self._emit_changed()
             self._persist_now()
-        return {"ok": True, "imported_arp": imported, "broadcast_addrs": addrs}
+            # Best-effort non-root identification for newly imported ARP neighbors
+            gw = get_default_gateway()
+            with ThreadPoolExecutor(max_workers=min(8, len(imported_ids))) as pool:
+                list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), imported_ids))
+        return {"ok": True, "imported_arp": len(imported_ids), "broadcast_addrs": addrs}
+
+    def _apply_identification(self, peer: PeerRecord, result: IdentificationResult) -> None:
+        peer.vendor = result.vendor
+        peer.device_type = result.device_type
+        peer.open_ports = list(result.open_ports)
+        peer.http_title = result.http_title
+        peer.http_server = result.http_server
+        peer.ssh_banner = result.ssh_banner
+        peer.netbios_name = result.netbios_name
+        peer.mdns_name = result.mdns_name
+        peer.rdns_name = result.rdns_name
+        peer.web_url = result.web_url
+        peer.randomized_mac = result.randomized_mac
+        peer.identified_at = result.identified_at or self._clock()
+        if (not peer.name or peer.name == peer.ip) and result.suggested_name:
+            peer.name = result.suggested_name
+        # Merge inferred remote-access services
+        svc_set = set(peer.services)
+        port_services = {22: "ssh", 445: "smb", 3389: "rdp", 5900: "vnc"}
+        for p, sname in port_services.items():
+            if p in result.open_ports:
+                svc_set.add(sname)
+        if result.web_url:
+            svc_set.add("web")
+        peer.services = sorted(svc_set)
+
+    def identify_peer(
+        self,
+        peer_id: str,
+        identify_fn: Optional[Callable[..., IdentificationResult]] = None,
+        gateway_ip: Optional[str] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            peer = self._peers.get(peer_id)
+            if peer is None:
+                return {"ok": False, "error": "peer not found"}
+            ip = peer.ip
+            mac = peer.mac
+        if not ip:
+            return {"ok": False, "error": "peer has no IP address"}
+
+        fn = identify_host if identify_fn is None else identify_fn
+        result = fn(ip, mac, gateway_ip=gateway_ip)
+        with self._lock:
+            peer = self._peers.get(peer_id)
+            if peer is None:
+                return {"ok": False, "error": "peer removed"}
+            self._apply_identification(peer, result)
+            peer_dict = peer.to_dict(now=self._clock())
+        self._emit_changed()
+        self._persist_now()
+        return {"ok": True, "peer": peer_dict, "identification": result.to_dict()}
+
+    def identify_unmanaged_peers(
+        self,
+        identify_fn: Optional[Callable[..., IdentificationResult]] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            targets = [
+                p.id
+                for p in self._peers.values()
+                if not p.managed and not p.hidden and p.ip
+            ]
+        if not targets:
+            return {"ok": True, "identified": 0}
+        gw = get_default_gateway()
+        fn = identify_host if identify_fn is None else identify_fn
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            results = list(
+                pool.map(lambda pid: self.identify_peer(pid, identify_fn=fn, gateway_ip=gw), targets)
+            )
+        count = sum(1 for r in results if r.get("ok"))
+        return {"ok": True, "identified": count}
+
+    def set_peer_hidden(self, peer_id: str, hidden: bool) -> bool:
+        with self._lock:
+            peer = self._peers.get(peer_id)
+            if peer is None or peer.is_self:
+                return False
+            peer.hidden = bool(hidden)
+        self._emit_changed()
+        self._persist_now()
+        return True
 
     def add_manual_peer(
         self,
@@ -843,6 +992,8 @@ class LanPulseMonitor:
                 peer.pinned = bool(updates["pinned"])
             if "muted" in updates:
                 peer.muted = bool(updates["muted"])
+            if "hidden" in updates and not peer.is_self:
+                peer.hidden = bool(updates["hidden"])
             result = peer.to_dict(now=self._clock())
         self._emit_changed()
         self._persist_now()

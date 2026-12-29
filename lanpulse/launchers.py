@@ -112,12 +112,26 @@ def launch_vnc(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     return _spawn([client, url])
 
 
+def launch_web(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
+    url = str(peer.get("web_url") or "").strip()
+    if not url:
+        ip = str(peer.get("ip") or "")
+        if not ip:
+            return False, "peer has no web URL or IP address"
+        url = f"http://{ip}"
+    opener = _find_first(["xdg-open"])
+    if not opener:
+        return False, "xdg-open not found"
+    return _spawn([opener, url])
+
+
 def launch_action(action: str, peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     mapping = {
         "ssh": launch_ssh,
         "files": launch_files,
         "rdp": launch_rdp,
         "vnc": launch_vnc,
+        "web": launch_web,
     }
     fn = mapping.get(action.lower())
     if fn is None:

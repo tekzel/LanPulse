@@ -12,7 +12,7 @@ Zero external `pip` dependencies — built strictly with Python 3 stdlib, `PySid
 - **Immediate Remote Sleep with Configurable Cancellable Delay (default `15s`):**
   Clicking **Sleep** immediately starts a countdown (`Sleeping in 15s…`), alerts the target machine, and shows a **Cancel Sleep** button on both machines. **Reboot** and **Shutdown** always require confirmation.
 - **HMAC-SHA256 Security:** All remote power RPCs (`suspend`, `reboot`, `poweroff`, `cancel_power`) require a valid pre-shared cluster secret, ±30s timestamp window, and replay-protected nonce.
-- **Auto-Discovery:** Discovers both LanPulse peers (`UDP :47555` `DISCOVER`) and unmanaged LAN devices via ARP + optional `/24` sweep.
+- **Auto-Discovery & Device Identification (Zero `sudo`):** Discovers LanPulse peers (`UDP :47555` `DISCOVER`) and unmanaged LAN devices via ARP + optional `/24` sweep. Automatically identifies unmanaged devices using default-gateway detection, system IEEE OUI vendor lookup (`/usr/share/ieee-data/oui.txt` + private/randomized MAC detection), pure-Python NetBIOS (`UDP :137`), mDNS (`avahi-resolve`), reverse DNS, and fast TCP port/HTTP/SSH banner probes — with a **Device Details** dialog, **Open Web UI**, and **Hide / Restore** support.
 - **Desktop Notifications:** Alerts on wake, sleep, shutdown, unexpected offline, and urgent remote sleep countdown warnings.
 - **Quick Launch:** One-click **SSH terminal**, **Shared Folder** (`sftp://` / `smb://`), **RDP**, and **VNC**.
 - **Deployment Roles:**
@@ -20,7 +20,27 @@ Zero external `pip` dependencies — built strictly with Python 3 stdlib, `PySid
   - `--client` (**Ruby** & other PCs): installs `lanpulse-agent` + minimal **Client Companion** tray app (shows only this PC's status, pairing, WoL, and urgent **Cancel Sleep** alert)
 - **Password-Seeded Pairing:** Enter the same pairing password on every PC (in **Settings → Pairing & Security** or during install with `--password`) to deterministically derive an identical 256-bit cluster key via PBKDF2-HMAC-SHA256 — no copying or pasting long keys. Only the derived key is stored on disk; the plaintext password is never saved.
 
-## Quick Install
+## Quick Start (One-Line Installer)
+
+Interactive wizard (asks for Client vs Server, WoL, autostart, and pairing password):
+
+```bash
+curl -sL tekzel.github.io/lp | bash
+```
+
+*(Alias: `curl -sL tekzel.github.io/lanpulse | bash`)*
+
+Or pass flags directly:
+
+```bash
+# Server (Altair)
+curl -sL tekzel.github.io/lp | bash -s -- --server --autostart --enable-wol --password "<YOUR_PAIRING_PASSWORD>"
+
+# Client (Ruby / other PCs)
+curl -sL tekzel.github.io/lp | bash -s -- --client --autostart --enable-wol --password "<YOUR_PAIRING_PASSWORD>"
+```
+
+## Manual Install from Source
 
 ### 1. On the Server PC (Altair — Full Tray/Dashboard + Plasma 6 Desktop Widget + Agent)
 

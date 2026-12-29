@@ -419,6 +419,10 @@ class PeerEditDialog(QtWidgets.QDialog):
         self.pinned_cb.setChecked(bool(self._peer.get("pinned", False)))
         self.muted_cb = QtWidgets.QCheckBox("Mute notifications for this device")
         self.muted_cb.setChecked(bool(self._peer.get("muted", False)))
+        self.hidden_cb = QtWidgets.QCheckBox("Hide device from main list")
+        self.hidden_cb.setChecked(bool(self._peer.get("hidden", False)))
+        if self._peer.get("is_self"):
+            self.hidden_cb.setEnabled(False)
 
         form.addRow("Hostname:", self.name_edit)
         form.addRow("Display alias:", self.alias_edit)
@@ -428,6 +432,7 @@ class PeerEditDialog(QtWidgets.QDialog):
         form.addRow("Share URL:", self.share_url_edit)
         form.addRow("", self.pinned_cb)
         form.addRow("", self.muted_cb)
+        form.addRow("", self.hidden_cb)
         layout.addLayout(form)
 
         bottom = QtWidgets.QHBoxLayout()
@@ -462,4 +467,5 @@ class PeerEditDialog(QtWidgets.QDialog):
             "share_url": self.share_url_edit.text().strip(),
             "pinned": self.pinned_cb.isChecked(),
             "muted": self.muted_cb.isChecked(),
+            "hidden": self.hidden_cb.isChecked(),
         }

@@ -79,7 +79,12 @@ Rectangle {
                     elide: Text.ElideRight
                     opacity: 0.7
                     font.pointSize: Kirigami.Theme.smallFont.pointSize
-                    text: (peer.ip ? peer.ip : "no IP") + " · " + rowRoot.statusText()
+                    text: (peer.ip ? peer.ip : "no IP")
+                        + " · "
+                        + rowRoot.statusText()
+                        + (!peer.managed && (peer.device_type || peer.vendor)
+                            ? " · " + (peer.device_type || peer.vendor)
+                            : "")
                 }
             }
 
@@ -130,6 +135,13 @@ Rectangle {
                 text: "RDP"
                 icon.name: "preferences-desktop-remote-desktop"
                 onClicked: rowRoot.launchClicked("rdp")
+            }
+
+            PlasmaComponents.ToolButton {
+                visible: Boolean(peer.web_url)
+                text: "Web"
+                icon.name: "internet-web-browser"
+                onClicked: rowRoot.launchClicked("web")
             }
 
             Item { Layout.fillWidth: true }

@@ -184,6 +184,17 @@ class LocalAPIServer:
                         self._send_json(200 if res.get("ok") else 400, res)
                         return
 
+                    if endpoint == "identify":
+                        res = monitor.identify_peer(peer_id)
+                        self._send_json(200 if res.get("ok") else 400, res)
+                        return
+
+                    if endpoint == "hide":
+                        hidden = bool(body.get("hidden", True))
+                        ok = monitor.set_peer_hidden(peer_id, hidden)
+                        self._send_json(200 if ok else 404, {"ok": ok, "hidden": hidden})
+                        return
+
                     if endpoint == "power":
                         action = str(body.get("action") or "").lower()
                         if action not in ("suspend", "reboot", "poweroff", "cancel_power"):

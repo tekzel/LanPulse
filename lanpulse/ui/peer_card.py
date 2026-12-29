@@ -59,6 +59,8 @@ class PeerCard(QtWidgets.QFrame):
     shutdown_requested = Signal(str)
     launch_requested = Signal(str, str)
     edit_requested = Signal(str)
+    identify_requested = Signal(str)
+    details_requested = Signal(str)
 
     def __init__(
         self,
@@ -170,6 +172,16 @@ class PeerCard(QtWidgets.QFrame):
         self.files_btn.clicked.connect(lambda: self.launch_requested.emit(self.peer_id, "files"))
         btn_row.addWidget(self.files_btn)
 
+        self.web_btn = QtWidgets.QPushButton("Web")
+        self.web_btn.setToolTip("Open device web interface in browser")
+        self.web_btn.clicked.connect(lambda: self.launch_requested.emit(self.peer_id, "web"))
+        btn_row.addWidget(self.web_btn)
+
+        self.identify_btn = QtWidgets.QPushButton("Identify")
+        self.identify_btn.setToolTip("Scan vendor, hostname, NetBIOS, mDNS, and open ports")
+        self.identify_btn.clicked.connect(lambda: self.identify_requested.emit(self.peer_id))
+        btn_row.addWidget(self.identify_btn)
+
         self.remote_btn = QtWidgets.QToolButton()
         self.remote_btn.setText("Remote ▾")
         self.remote_btn.setPopupMode(
@@ -186,6 +198,12 @@ class PeerCard(QtWidgets.QFrame):
         remote_menu.addAction(act_vnc)
         self.remote_btn.setMenu(remote_menu)
         btn_row.addWidget(self.remote_btn)
+
+        self.details_btn = QtWidgets.QToolButton()
+        self.details_btn.setText("ℹ")
+        self.details_btn.setToolTip("View device details / hide")
+        self.details_btn.clicked.connect(lambda: self.details_requested.emit(self.peer_id))
+        btn_row.addWidget(self.details_btn)
 
         self.edit_btn = QtWidgets.QToolButton()
         self.edit_btn.setText("✎")
@@ -265,7 +283,17 @@ class PeerCard(QtWidgets.QFrame):
         if managed:
             details.append("Paired" if paired else "Agent (unpaired)")
         else:
-            details.append("Unmanaged (ping/WoL)")
+            dev_type = str(peer.get("device_type") or "")
+            vendor = str(peer.get("vendor") or "")
+            if dev_type:
+                details.append(dev_type)
+            if vendor and vendor.lower() not in dev_type.lower():
+                details.append(vendor)
+            http_title = str(peer.get("http_title") or "")
+            if http_title and http_title.lower() not in name.lower():
+                details.append(f"Web: {http_title}")
+            if not dev_type and not vendor:
+                details.append("Unmanaged (ping/WoL)")
         self.status_detail.setText("  ·  ".join(details))
 
         # Contextual button state
@@ -320,6 +348,10 @@ class PeerCard(QtWidgets.QFrame):
         self.ssh_btn.setEnabled(online)
         self.files_btn.setEnabled(online)
         self.remote_btn.setEnabled(online)
+        self.web_btn.setVisible(bool(peer.get("web_url")))
+        self.web_btn.setEnabled(online and bool(peer.get("web_url")))
+        self.identify_btn.setVisible(not managed and not is_self)
+        self.identify_btn.setEnabled(bool(peer.get("ip")))
 
         border_color = color if state == "sleeping_soon" else "#334155"
         self.setStyleSheet(

@@ -77,6 +77,8 @@ fi
 
 DESKTOP_ARGS=()
 [ "$AUTOSTART" -eq 1 ] && DESKTOP_ARGS+=(--autostart)
+[ -n "$PASSWORD" ] && DESKTOP_ARGS+=(--password "$PASSWORD")
+[ -n "$SECRET" ] && DESKTOP_ARGS+=(--secret "$SECRET")
 
 AGENT_ARGS=()
 [ -n "$PASSWORD" ] && AGENT_ARGS+=(--password "$PASSWORD")

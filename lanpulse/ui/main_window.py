@@ -10,6 +10,7 @@ from lanpulse import APP_NAME, VERSION
 from lanpulse.launchers import launch_action
 from lanpulse.monitor import LanPulseMonitor, PeerRecord
 from lanpulse.qt_compat import QtCore, QtWidgets, Signal, Slot, exec_dialog
+from lanpulse.ui.details_dialog import DeviceDetailsDialog
 from lanpulse.ui.peer_card import PeerCard
 from lanpulse.ui.settings_dialog import PeerEditDialog, SettingsDialog
 from lanpulse.ui.tray import LanPulseTray, build_tray_icon
@@ -150,6 +151,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_btn.clicked.connect(self.open_update_dialog)
         header.addWidget(self.update_btn)
 
+        self.identify_all_btn = QtWidgets.QPushButton("Identify Unknown")
+        self.identify_all_btn.setToolTip("Scan unmanaged devices for vendor, hostname, type & ports")
+        self.identify_all_btn.clicked.connect(self.identify_all_unknown)
+        header.addWidget(self.identify_all_btn)
+
         self.scan_btn = QtWidgets.QPushButton("Scan LAN")
         self.scan_btn.clicked.connect(self.scan_network)
         header.addWidget(self.scan_btn)
@@ -173,11 +179,14 @@ class MainWindow(QtWidgets.QMainWindow):
             ("asleep", "Asleep"),
             ("off", "Off"),
             ("offline", "Offline"),
+            ("hidden", "Hidden"),
         ):
             btn = QtWidgets.QPushButton(label)
             btn.setCheckable(True)
             btn.setChecked(key == "all")
             btn.clicked.connect(lambda _c=False, k=key: self._set_filter(k))
+            if key == "hidden":
+                btn.setVisible(False)
             self._filter_btns[key] = btn
             filter_row.addWidget(btn)
         filter_row.addStretch(1)
@@ -208,6 +217,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.refresh_peers()
 
     def _matches_filter(self, peer: dict[str, Any]) -> bool:
+        if self._filter == "hidden":
+            return bool(peer.get("hidden", False))
+        if peer.get("hidden", False):
+            return False
         if self._filter == "all":
             return True
         st = str(peer.get("state") or "")
@@ -232,6 +245,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._filter_btns["off"].setText(f"Off ({summary['off']})")
         self._filter_btns["offline"].setText(f"Offline ({summary['offline']})")
+        hidden_cnt = summary.get("hidden", 0)
+        self._filter_btns["hidden"].setText(f"Hidden ({hidden_cnt})")
+        self._filter_btns["hidden"].setVisible(hidden_cnt > 0 or self._filter == "hidden")
 
         if self.monitor.effective_secret():
             self.secret_badge.setText("🔒 Paired secret active")
@@ -240,7 +256,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.secret_badge.setText("⚠ No pairing secret (Settings → Pairing)")
             self.secret_badge.setStyleSheet("color: #f59e0b; font-size: 8.5pt;")
 
-        peers = [p for p in self.monitor.list_peers() if self._matches_filter(p)]
+        peers = [
+            p
+            for p in self.monitor.list_peers(include_hidden=(self._filter == "hidden"))
+            if self._matches_filter(p)
+        ]
         delay = self.monitor.config.sleep_delay_sec
 
         # Rebuild cleanly while preserving widgets for existing peers
@@ -265,6 +285,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 card.shutdown_requested.connect(self._on_shutdown)
                 card.launch_requested.connect(self._on_launch)
                 card.edit_requested.connect(self._on_edit_peer)
+                card.identify_requested.connect(self._on_identify_peer)
+                card.details_requested.connect(self._on_details_peer)
                 self._cards[pid] = card
             else:
                 card.update_peer(peer, sleep_delay_sec=delay)
@@ -402,6 +424,43 @@ class MainWindow(QtWidgets.QMainWindow):
             except ValueError as exc:
                 QtWidgets.QMessageBox.warning(self, APP_NAME, str(exc))
 
+    def _on_identify_peer(self, peer_id: str) -> None:
+        self.status_bar.showMessage("Identifying device…")
+
+        def worker() -> None:
+            res = self.monitor.identify_peer(peer_id)
+            if res.get("ok") and res.get("peer"):
+                p = res["peer"]
+                msg = (
+                    f"Identified {p['display_name']}: "
+                    f"{p.get('device_type') or 'Unknown'}"
+                    + (f" ({p['vendor']})" if p.get("vendor") else "")
+                )
+            else:
+                msg = f"Identify failed: {res.get('error')}"
+            self.bridge.status_message.emit(msg)
+
+        threading.Thread(target=worker, daemon=True, name="lanpulse-identify").start()
+
+    def _on_details_peer(self, peer_id: str) -> None:
+        peer = self.monitor.get_peer(peer_id)
+        if peer is None:
+            return
+        dlg = DeviceDetailsDialog(peer, self.monitor, self)
+        exec_dialog(dlg)
+        self.refresh_peers()
+
+    def identify_all_unknown(self) -> None:
+        self.identify_all_btn.setEnabled(False)
+        self.status_bar.showMessage("Identifying unmanaged LAN devices…")
+
+        def worker() -> None:
+            res = self.monitor.identify_unmanaged_peers()
+            msg = f"Identified {res.get('identified', 0)} unmanaged device(s)."
+            self.bridge.scan_done.emit(msg)
+
+        threading.Thread(target=worker, daemon=True, name="lanpulse-identify-all").start()
+
     def scan_network(self) -> None:
         self.scan_btn.setEnabled(False)
         self.status_bar.showMessage("Scanning local network…")
@@ -416,6 +475,7 @@ class MainWindow(QtWidgets.QMainWindow):
     @Slot(str)
     def _on_scan_done(self, msg: str) -> None:
         self.scan_btn.setEnabled(True)
+        self.identify_all_btn.setEnabled(True)
         self.status_bar.showMessage(msg)
         self.refresh_peers()
 

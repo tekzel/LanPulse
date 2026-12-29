@@ -12,6 +12,8 @@ AUTOSTART_DIR="$CONFIG_DIR/autostart"
 AUTOSTART=0
 ROLE=""
 NO_START=0
+PASSWORD_ARG=""
+SECRET_ARG=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -31,6 +33,22 @@ while [ "$#" -gt 0 ]; do
             ROLE="${1#*=}"
             shift
             ;;
+        --password)
+            PASSWORD_ARG="${2:-}"
+            shift 2
+            ;;
+        --password=*)
+            PASSWORD_ARG="${1#*=}"
+            shift
+            ;;
+        --secret)
+            SECRET_ARG="${2:-}"
+            shift 2
+            ;;
+        --secret=*)
+            SECRET_ARG="${1#*=}"
+            shift
+            ;;
         *)
             echo "Unknown option: $1" >&2
             exit 1
@@ -43,14 +61,20 @@ if [ -n "$ROLE" ] && [ "$ROLE" != "server" ] && [ "$ROLE" != "client" ]; then
     exit 1
 fi
 
-if [ -n "$ROLE" ]; then
+CONFIG_UPDATED=0
+if [ -n "$ROLE" ] || [ -n "$PASSWORD_ARG" ] || [ -n "$SECRET_ARG" ]; then
+    CONFIG_UPDATED=1
     mkdir -p "$CONFIG_DIR/lanpulse"
-    python3 - "$CONFIG_DIR/lanpulse/config.json" "$ROLE" <<'PYEOF'
+    LANPULSE_PAIR_PASSWORD="$PASSWORD_ARG" LANPULSE_RAW_SECRET="$SECRET_ARG" PYTHONPATH="$SCRIPT_DIR" python3 - "$CONFIG_DIR/lanpulse/config.json" "$ROLE" <<'PYEOF'
 import json, os, sys, tempfile
 from pathlib import Path
+from lanpulse.config import derive_secret_from_password
 
 cfg_path = Path(sys.argv[1])
 role = sys.argv[2]
+pw = os.environ.get("LANPULSE_PAIR_PASSWORD", "")
+raw_secret = os.environ.get("LANPULSE_RAW_SECRET", "")
+
 data = {}
 if cfg_path.is_file():
     try:
@@ -59,7 +83,14 @@ if cfg_path.is_file():
             data = loaded
     except Exception:
         data = {}
-data["role"] = role
+
+if role:
+    data["role"] = role
+if pw:
+    data["cluster_secret"] = derive_secret_from_password(pw)
+elif raw_secret:
+    data["cluster_secret"] = raw_secret
+
 fd, tmp = tempfile.mkstemp(prefix=".config.json.", dir=str(cfg_path.parent))
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -137,15 +168,24 @@ fi
 
 echo "Installed LanPulse desktop tray app:"
 [ -n "$ROLE" ] && echo "  Role:      $ROLE"
+[ -n "$PASSWORD_ARG" ] && echo "  Pairing:   synced password-derived key into config.json"
+[ -n "$SECRET_ARG" ] && echo "  Pairing:   synced cluster key into config.json"
 echo "  Icon:      $ICON_DIR/${APP_ID}.svg"
 echo "  Launcher:  $APPS_DIR/${APP_ID}.desktop"
 if [ "$AUTOSTART" -eq 1 ]; then
     echo "  Autostart: $AUTOSTART_DIR/${APP_ID}.desktop"
 fi
 
-# Auto-launch minimized in current graphical session if not already running
+# Auto-launch (or restart if role/key changed) in current graphical session
 if [ "$NO_START" -eq 0 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
-    if ! curl -fsS --max-time 1 http://127.0.0.1:47556/api/health >/dev/null 2>&1; then
+    if curl -fsS --max-time 1 http://127.0.0.1:47556/api/health >/dev/null 2>&1; then
+        if [ "$CONFIG_UPDATED" -eq 1 ]; then
+            pkill -f "^python3 $SCRIPT_DIR/main.py" 2>/dev/null || true
+            sleep 0.8
+            nohup python3 "$SCRIPT_DIR/main.py" --minimized >/tmp/lanpulse-tray.log 2>&1 </dev/null &
+            echo "  Restarted: LanPulse tray app to apply updated role/pairing key"
+        fi
+    else
         nohup python3 "$SCRIPT_DIR/main.py" --minimized >/tmp/lanpulse-tray.log 2>&1 </dev/null &
         echo "  Started:   LanPulse tray app in background (/tmp/lanpulse-tray.log)"
     fi

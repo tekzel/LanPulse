@@ -1,0 +1,153 @@
+"""Unit tests for non-root device identification, hidden peers, and pairing reload."""
+
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from lanpulse.config import AppConfig, PeerStore
+from lanpulse.identify import (
+    IdentificationResult,
+    classify_device,
+    extract_http_title,
+    is_randomized_mac,
+    lookup_mac_vendor,
+    parse_netbios_response,
+)
+from lanpulse.monitor import LanPulseMonitor
+
+
+class TestIdentify(unittest.TestCase):
+    def test_randomized_mac_detection(self) -> None:
+        self.assertTrue(is_randomized_mac("ca:88:87:bc:45:2e"))
+        self.assertTrue(is_randomized_mac("02:11:22:33:44:55"))
+        self.assertFalse(is_randomized_mac("48:4d:7e:f3:a9:1e"))
+        self.assertFalse(is_randomized_mac("24:5e:be:41:ad:9f"))
+
+    def test_lookup_mac_vendor_oui_file_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            oui_file = Path(tmp) / "oui.txt"
+            oui_file.write_text(
+                "24-5E-BE   (hex)\t\tQNAP Systems, Inc.\n"
+                "AA-BB-CC   (hex)\t\tTest Vendor Corp.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                lookup_mac_vendor("aa:bb:cc:11:22:33", oui_paths=(str(oui_file),)),
+                "Test Vendor Corp.",
+            )
+            self.assertEqual(
+                lookup_mac_vendor("ca:88:87:bc:45:2e", oui_paths=(str(oui_file),)),
+                "Private / Randomized MAC",
+            )
+            # Built-in fallback still works even when OUI file doesn't list it
+            self.assertEqual(
+                lookup_mac_vendor("b8:27:eb:00:00:01", oui_paths=(str(oui_file),)),
+                "Raspberry Pi Foundation",
+            )
+
+    def test_extract_http_title(self) -> None:
+        html = "<html><head>\n<TITLE>QNAP &amp; Home NAS</title></head><body></body></html>"
+        self.assertEqual(extract_http_title(html), "QNAP & Home NAS")
+        self.assertEqual(extract_http_title("<html><body>No title</body></html>"), "")
+        self.assertEqual(extract_http_title("<title>403 Forbidden</title>"), "")
+        self.assertEqual(extract_http_title("<title>404 Not Found</title>"), "")
+
+    def test_parse_netbios_response(self) -> None:
+        # Variant 1: qdcount=1 (compressed answer name pointer)
+        header = struct.pack("!HHHHHH", 0x1337, 0x8400, 1, 1, 0, 0)
+        qname = b"\x20" + b"CK" + (b"AA" * 15) + b"\x00"
+        question = qname + struct.pack("!HH", 0x0021, 0x0001)
+        answer_head = b"\xc0\x0c" + struct.pack("!HHIH", 0x0021, 0x0001, 0, 37)
+        num_names = bytes([2])
+        entry1 = b"OFFICE-NAS     " + bytes([0x20]) + struct.pack("!H", 0x0400)
+        entry2 = b"WORKGROUP      " + bytes([0x00]) + struct.pack("!H", 0x8400)
+        pkt = header + question + answer_head + num_names + entry1 + entry2
+        host, wg = parse_netbios_response(pkt)
+        self.assertEqual(host, "OFFICE-NAS")
+        self.assertEqual(wg, "WORKGROUP")
+
+        # Variant 2: qdcount=0 (matches real Samba / QNAP NBSTAT responses)
+        header0 = struct.pack("!HHHHHH", 0x1337, 0x8400, 0, 1, 0, 0)
+        ans0 = qname + struct.pack("!HHIH", 0x0021, 0x0001, 0, 37) + num_names
+        entry_nas = b"SUNRISE        " + bytes([0x00]) + struct.pack("!H", 0x0400)
+        pkt0 = header0 + ans0 + entry_nas + entry2
+        host0, wg0 = parse_netbios_response(pkt0)
+        self.assertEqual(host0, "SUNRISE")
+        self.assertEqual(wg0, "WORKGROUP")
+
+    def test_classify_device_profiles(self) -> None:
+        t, n = classify_device(ip="10.0.0.1", is_gateway=True)
+        self.assertEqual(t, "Router / Gateway")
+        self.assertIn("Router", n)
+
+        t, n = classify_device(
+            ip="10.0.0.101",
+            vendor="QNAP Systems, Inc.",
+            open_ports=[80, 443, 445, 8080],
+            http_title="HomeNAS QTS",
+        )
+        self.assertEqual(t, "NAS / Storage")
+        self.assertEqual(n, "HomeNAS QTS")
+
+        t, n = classify_device(
+            ip="10.0.0.106",
+            vendor="Private / Randomized MAC",
+            randomized_mac=True,
+        )
+        self.assertEqual(t, "Phone / Tablet")
+
+        t, _ = classify_device(ip="10.0.0.55", open_ports=[631, 9100])
+        self.assertEqual(t, "Printer")
+
+        t, _ = classify_device(
+            ip="10.0.0.88",
+            open_ports=[445, 3389],
+            netbios_name="GAMING-PC",
+        )
+        self.assertEqual(t, "Windows PC")
+
+    def test_monitor_identify_and_hide_and_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PeerStore(Path(tmp) / "peers.json")
+            cfg = AppConfig(role="server", cluster_secret="old-key", show_self_in_list=False)
+            mon = LanPulseMonitor(cfg, store=store, start_network=False)
+            peer = mon.add_manual_peer("10.0.0.101", "10.0.0.101", "24:5e:be:41:ad:9f")
+            pid = peer["id"]
+
+            def fake_identify(ip, mac="", gateway_ip=None):
+                return IdentificationResult(
+                    ip=ip,
+                    mac=mac,
+                    vendor="QNAP Systems, Inc.",
+                    device_type="NAS / Storage",
+                    suggested_name="HomeNAS",
+                    open_ports=[22, 80, 445],
+                    http_title="QNAP QTS",
+                    web_url="http://10.0.0.101",
+                    identified_at=1234.0,
+                )
+
+            res = mon.identify_peer(pid, identify_fn=fake_identify)
+            self.assertTrue(res["ok"])
+            updated = mon.get_peer(pid)
+            self.assertEqual(updated["name"], "HomeNAS")
+            self.assertEqual(updated["device_type"], "NAS / Storage")
+            self.assertEqual(updated["vendor"], "QNAP Systems, Inc.")
+            self.assertIn("web", updated["services"])
+            self.assertIn("ssh", updated["services"])
+
+            # Hide peer excludes it from default list_peers() and counts in summary['hidden']
+            self.assertTrue(mon.set_peer_hidden(pid, True))
+            self.assertEqual(len(mon.list_peers()), 0)
+            self.assertEqual(len(mon.list_peers(include_hidden=True)), 1)
+            self.assertEqual(mon.get_summary()["hidden"], 1)
+
+            # Changing secret resets non-self paired flag
+            cfg2 = AppConfig(role="server", cluster_secret="new-key", show_self_in_list=False)
+            mon.reload_config(cfg2)
+            self.assertEqual(mon.effective_secret(), "new-key")
+
+
+if __name__ == "__main__":
+    unittest.main()

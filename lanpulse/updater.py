@@ -176,6 +176,19 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
                 )
                 if up.stdout.strip():
                     emit(up.stdout.strip())
+                if up.returncode == 0 and shutil.which("systemctl"):
+                    chk_ps = subprocess.run(
+                        ["systemctl", "--user", "is-active", "--quiet", "plasma-plasmashell.service"],
+                        timeout=5,
+                    )
+                    if chk_ps.returncode == 0:
+                        emit("$ systemctl --user restart plasma-plasmashell.service")
+                        subprocess.run(
+                            ["systemctl", "--user", "restart", "plasma-plasmashell.service"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=15,
+                        )
         except (OSError, subprocess.SubprocessError) as exc:
             emit(f"[WARN] Could not upgrade Plasma widget: {exc}")
 

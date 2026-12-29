@@ -13,9 +13,13 @@ fi
 if kpackagetool6 --type Plasma/Applet --show "$WIDGET_ID" >/dev/null 2>&1; then
     kpackagetool6 --type Plasma/Applet --upgrade "$WIDGET_DIR"
     echo "Upgraded Plasma 6 widget: $WIDGET_ID"
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet plasma-plasmashell.service; then
+        systemctl --user restart plasma-plasmashell.service || true
+        echo "Reloaded Plasma shell to activate updated widget."
+    fi
 else
     kpackagetool6 --type Plasma/Applet --install "$WIDGET_DIR"
     echo "Installed Plasma 6 widget: $WIDGET_ID"
 fi
 
-echo "Tip: Right-click your Plasma 6 panel -> Add Widgets -> search 'LanPulse'."
+echo "Tip: Right-click your desktop -> Add Widgets -> search 'LanPulse'."

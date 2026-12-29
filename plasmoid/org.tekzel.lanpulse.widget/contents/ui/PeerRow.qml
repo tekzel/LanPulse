@@ -102,25 +102,22 @@ Rectangle {
 
             // Primary contextual button
             PlasmaComponents.Button {
-                visible: rowRoot.stateKey === "sleeping_soon"
+                visible: rowRoot.stateKey === "sleeping_soon" && rowRoot.canControl
                 text: "Cancel"
-                enabled: rowRoot.canControl
                 onClicked: rowRoot.cancelClicked()
             }
 
             PlasmaComponents.Button {
-                visible: rowRoot.isWakeable
+                visible: rowRoot.isWakeable && Boolean(peer.mac)
                 text: "Wake"
                 icon.name: "system-reboot"
-                enabled: Boolean(peer.mac)
                 onClicked: rowRoot.wakeClicked()
             }
 
             PlasmaComponents.Button {
-                visible: rowRoot.stateKey === "awake"
+                visible: rowRoot.stateKey === "awake" && rowRoot.canControl
                 text: "Sleep"
                 icon.name: "system-suspend"
-                enabled: rowRoot.canControl
                 onClicked: rowRoot.sleepClicked()
             }
         }

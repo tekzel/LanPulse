@@ -306,10 +306,13 @@ class PeerCard(QtWidgets.QFrame):
                 "border-radius: 6px; padding: 5px 12px; }"
                 "QPushButton:hover { background-color: #fbbf24; }"
             )
+            self.primary_btn.setVisible(True)
+            self.power_menu_btn.setVisible(False)
             self.power_menu_btn.setEnabled(False)
         elif state in WAKEABLE_STATES:
             has_mac = bool(peer.get("mac"))
             self.primary_btn.setText("Wake")
+            self.primary_btn.setVisible(has_mac)
             self.primary_btn.setEnabled(has_mac)
             self.primary_btn.setToolTip("" if has_mac else "MAC address required for WoL")
             self.primary_btn.setStyleSheet(
@@ -318,10 +321,12 @@ class PeerCard(QtWidgets.QFrame):
                 "QPushButton:hover { background-color: #3b82f6; }"
                 "QPushButton:disabled { background-color: #334155; color: #94a3b8; }"
             )
+            self.power_menu_btn.setVisible(False)
             self.power_menu_btn.setEnabled(False)
         elif state == "awake":
             label = f"Sleep ({sleep_delay_sec}s)" if sleep_delay_sec > 0 else "Sleep Now"
             self.primary_btn.setText(label)
+            self.primary_btn.setVisible(managed)
             self.primary_btn.setEnabled(can_control)
             self.primary_btn.setToolTip(
                 "Start cancellable remote sleep countdown"
@@ -334,14 +339,17 @@ class PeerCard(QtWidgets.QFrame):
                 "QPushButton:hover { background-color: #6366f1; }"
                 "QPushButton:disabled { background-color: #334155; color: #94a3b8; }"
             )
+            self.power_menu_btn.setVisible(can_control)
             self.power_menu_btn.setEnabled(can_control)
         else:
             self.primary_btn.setText(STATE_LABELS.get(state, state.title()))
+            self.primary_btn.setVisible(True)
             self.primary_btn.setEnabled(False)
             self.primary_btn.setStyleSheet(
                 "QPushButton { background-color: #334155; color: #cbd5e1; font-weight: bold;"
                 "border-radius: 6px; padding: 5px 12px; }"
             )
+            self.power_menu_btn.setVisible(False)
             self.power_menu_btn.setEnabled(False)
 
         online = state in ("awake", "sleeping_soon") and bool(peer.get("ip")) and not is_self

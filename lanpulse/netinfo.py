@@ -204,6 +204,19 @@ def get_broadcast_addresses() -> list[str]:
     return addrs
 
 
+def get_active_local_networks() -> list[ipaddress.IPv4Network]:
+    """Return actual active non-loopback IPv4 interface networks (uncapped for membership checks)."""
+    nets: list[ipaddress.IPv4Network] = []
+    for iface in get_network_interfaces():
+        try:
+            net = ipaddress.IPv4Network(f"{iface.ip}/{iface.prefix_len}", strict=False)
+        except ValueError:
+            continue
+        if net not in nets:
+            nets.append(net)
+    return nets
+
+
 def get_local_subnets(max_hosts: int = 256) -> list[ipaddress.IPv4Network]:
     """Return local IPv4 networks suitable for bounded discovery sweeps."""
     nets: list[ipaddress.IPv4Network] = []

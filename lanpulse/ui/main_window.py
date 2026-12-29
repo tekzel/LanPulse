@@ -31,6 +31,96 @@ class MonitorBridge(QtCore.QObject):
     prompt_update_requested = Signal()
 
 
+class CollapsibleBranch(QtWidgets.QWidget):
+    """Collapsible tree branch holding PeerCard widgets with subtle left tree guide."""
+
+    def __init__(
+        self,
+        group_key: str,
+        title: str,
+        expanded: bool = True,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.group_key = group_key
+        self._title = title
+        self._expanded = bool(expanded)
+        self._total = 0
+        self._awake = 0
+        self._card_ids: list[str] = []
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+
+        self.header_btn = QtWidgets.QPushButton(self)
+        self.header_btn.setObjectName("BranchHeader")
+        self.header_btn.setCheckable(True)
+        self.header_btn.setChecked(self._expanded)
+        self.header_btn.setCursor(
+            QtCore.Qt.CursorShape.PointingHandCursor
+            if hasattr(QtCore.Qt, "CursorShape")
+            else QtCore.Qt.PointingHandCursor
+        )
+        self.header_btn.toggled.connect(self.set_expanded)
+        outer.addWidget(self.header_btn)
+
+        self.body = QtWidgets.QWidget(self)
+        self.body.setObjectName("BranchBody")
+        self.body.setVisible(self._expanded)
+        self.body_layout = QtWidgets.QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(12, 2, 0, 4)
+        self.body_layout.setSpacing(8)
+        outer.addWidget(self.body)
+
+        self._update_header_text()
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        was_blocked = self.header_btn.blockSignals(True)
+        self.header_btn.setChecked(self._expanded)
+        self.header_btn.blockSignals(was_blocked)
+        self.body.setVisible(self._expanded)
+        self._update_header_text()
+
+    def set_counts(self, total: int, awake: int) -> None:
+        self._total = int(total)
+        self._awake = int(awake)
+        self._update_header_text()
+
+    def _update_header_text(self) -> None:
+        chevron = "▾" if self._expanded else "▸"
+        if self._total > 0:
+            self.header_btn.setText(f"{chevron}  {self._title}  ({self._total} · {self._awake} awake)")
+        else:
+            self.header_btn.setText(f"{chevron}  {self._title}  (0)")
+
+    @property
+    def card_ids(self) -> list[str]:
+        return list(self._card_ids)
+
+    def sync_cards(self, ordered_ids: list[str], cards_by_id: dict[str, PeerCard]) -> bool:
+        """Update child PeerCard order only when changed to avoid scroll/layout churn."""
+        if ordered_ids == self._card_ids:
+            return False
+        ordered_set = set(ordered_ids)
+        while self.body_layout.count() > 0:
+            item = self.body_layout.takeAt(0)
+            w = item.widget()
+            if w is not None and getattr(w, "peer_id", None) not in ordered_set:
+                w.hide()
+        for pid in ordered_ids:
+            card = cards_by_id.get(pid)
+            if card is not None:
+                self.body_layout.addWidget(card)
+                card.show()
+        self._card_ids = list(ordered_ids)
+        return True
+
+
 class MainWindow(QtWidgets.QMainWindow):
     """LanPulse dashboard window with summary filters, peer cards, and tray integration."""
 
@@ -116,6 +206,10 @@ class MainWindow(QtWidgets.QMainWindow):
             "QToolButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155;"
             "border-radius: 6px; padding: 5px 8px; }"
             "QToolButton:hover { background-color: #334155; }"
+            "QPushButton#BranchHeader { background-color: #162033; color: #e2e8f0; border: 1px solid #293548;"
+            "border-radius: 7px; padding: 7px 12px; text-align: left; font-weight: bold; }"
+            "QPushButton#BranchHeader:hover { background-color: #1e293b; border-color: #475569; }"
+            "QWidget#BranchBody { border-left: 2px solid #334155; margin-left: 10px; }"
             "QStatusBar { background-color: #0b1120; color: #94a3b8; border-top: 1px solid #1e293b; }"
         )
 
@@ -195,14 +289,45 @@ class MainWindow(QtWidgets.QMainWindow):
         filter_row.addWidget(self.secret_badge)
         layout.addLayout(filter_row)
 
-        # Scroll area for peer cards
+        # Scroll area for collapsible 3-branch peer tree
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
+        self.scroll_area = scroll
         self.card_container = QtWidgets.QWidget()
         self.card_container.setObjectName("CardContainer")
         self.cards_layout = QtWidgets.QVBoxLayout(self.card_container)
         self.cards_layout.setContentsMargins(0, 0, 4, 0)
         self.cards_layout.setSpacing(10)
+
+        self._branches: dict[str, CollapsibleBranch] = {
+            "managed": CollapsibleBranch(
+                "managed", "Managed Devices (Agent)", expanded=True, parent=self.card_container
+            ),
+            "identified": CollapsibleBranch(
+                "identified", "Identified Devices", expanded=False, parent=self.card_container
+            ),
+            "unidentified": CollapsibleBranch(
+                "unidentified",
+                "Unidentified Devices (No Services)",
+                expanded=False,
+                parent=self.card_container,
+            ),
+        }
+        for key in ("managed", "identified", "unidentified"):
+            self.cards_layout.addWidget(self._branches[key])
+
+        self._empty_label = QtWidgets.QLabel(
+            "No matching devices. Click 'Scan LAN' or '+ Add Device'."
+        )
+        self._empty_label.setStyleSheet("color: #64748b; padding: 32px;")
+        self._empty_label.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignCenter
+            if hasattr(QtCore.Qt, "AlignmentFlag")
+            else QtCore.Qt.AlignCenter
+        )
+        self._empty_label.setVisible(False)
+        self.cards_layout.addWidget(self._empty_label)
+
         self.cards_layout.addStretch(1)
         scroll.setWidget(self.card_container)
         layout.addWidget(scroll, 1)
@@ -262,22 +387,34 @@ class MainWindow(QtWidgets.QMainWindow):
             if self._matches_filter(p)
         ]
         delay = self.monitor.config.sleep_delay_sec
+        vbar = self.scroll_area.verticalScrollBar()
+        saved_scroll = vbar.value()
 
-        # Rebuild cleanly while preserving widgets for existing peers
+        awake_states = ("awake", "sleeping_soon", "waking", "rebooting")
+        buckets: dict[str, list[str]] = {
+            "managed": [],
+            "identified": [],
+            "unidentified": [],
+        }
+        awake_counts: dict[str, int] = {
+            "managed": 0,
+            "identified": 0,
+            "unidentified": 0,
+        }
         seen_ids: set[str] = set()
-        # Remove trailing stretch temporarily
-        while self.cards_layout.count() > 0:
-            item = self.cards_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.setParent(None)
-
         for peer in peers:
             pid = str(peer["id"])
             seen_ids.add(pid)
+            group = str(peer.get("device_group") or "")
+            if group not in buckets:
+                group = "managed" if peer.get("managed") else "unidentified"
+            buckets[group].append(pid)
+            if str(peer.get("state") or "") in awake_states:
+                awake_counts[group] += 1
+
             card = self._cards.get(pid)
             if card is None:
-                card = PeerCard(peer, sleep_delay_sec=delay, parent=self.card_container)
+                card = PeerCard(peer, sleep_delay_sec=delay, parent=self._branches[group].body)
                 card.wake_requested.connect(self._on_wake)
                 card.sleep_requested.connect(self._on_sleep)
                 card.cancel_requested.connect(self._on_cancel_sleep)
@@ -290,23 +427,49 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._cards[pid] = card
             else:
                 card.update_peer(peer, sleep_delay_sec=delay)
-            self.cards_layout.addWidget(card)
 
-        for stale_id in [k for k in self._cards if k not in seen_ids]:
-            old = self._cards.pop(stale_id)
-            old.deleteLater()
-
-        if not peers:
-            empty = QtWidgets.QLabel("No matching devices. Click 'Scan LAN' or '+ Add Device'.")
-            empty.setStyleSheet("color: #64748b; padding: 32px;")
-            empty.setAlignment(
-                QtCore.Qt.AlignmentFlag.AlignCenter
-                if hasattr(QtCore.Qt, "AlignmentFlag")
-                else QtCore.Qt.AlignCenter
+        stale_ids = [k for k in self._cards if k not in seen_ids]
+        structural = bool(stale_ids)
+        for key in ("managed", "identified", "unidentified"):
+            branch = self._branches[key]
+            target_visible = len(buckets[key]) > 0 or (
+                key == "managed" and self._filter == "all" and bool(peers)
             )
-            self.cards_layout.addWidget(empty)
+            if branch.card_ids != buckets[key] or branch.isVisible() != target_visible:
+                structural = True
 
-        self.cards_layout.addStretch(1)
+        if structural:
+            self.card_container.setUpdatesEnabled(False)
+        try:
+            for stale_id in stale_ids:
+                old = self._cards.pop(stale_id)
+                old.hide()
+                old.setParent(None)
+                old.deleteLater()
+
+            for key in ("managed", "identified", "unidentified"):
+                branch = self._branches[key]
+                branch.set_counts(len(buckets[key]), awake_counts[key])
+                branch.sync_cards(buckets[key], self._cards)
+                target_visible = len(buckets[key]) > 0 or (
+                    key == "managed" and self._filter == "all" and bool(peers)
+                )
+                branch.setVisible(target_visible)
+
+            self._empty_label.setVisible(not peers)
+        finally:
+            if structural:
+                self.card_container.setUpdatesEnabled(True)
+
+        if saved_scroll > 0:
+            vbar.setValue(min(saved_scroll, vbar.maximum()))
+            if structural:
+                QtCore.QTimer.singleShot(
+                    0,
+                    lambda pos=saved_scroll: self.scroll_area.verticalScrollBar().setValue(
+                        min(pos, self.scroll_area.verticalScrollBar().maximum())
+                    ),
+                )
         if self.tray is not None:
             self.tray.refresh()
 

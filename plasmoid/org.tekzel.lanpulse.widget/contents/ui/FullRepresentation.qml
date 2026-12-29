@@ -16,10 +16,201 @@ PlasmaExtras.Representation {
     property string pendingActionPeerName: ""
     property string pendingAction: ""
 
+    property bool expandManaged: true
+    property bool expandIdentified: false
+    property bool expandUnidentified: false
+    property var peerMap: ({})
+    property int dataRevision: 0
+
     Layout.minimumWidth: Kirigami.Units.gridUnit * 19
     Layout.minimumHeight: Kirigami.Units.gridUnit * 14
     Layout.preferredWidth: Kirigami.Units.gridUnit * 22
     Layout.preferredHeight: Kirigami.Units.gridUnit * 19
+
+    function peerForId(pid, rev) {
+        if (!pid) {
+            return null;
+        }
+        return fullRoot.peerMap[pid] || null;
+    }
+
+    function classifyGroup(p) {
+        if (p.device_group === "managed" || p.device_group === "identified" || p.device_group === "unidentified") {
+            return p.device_group;
+        }
+        if (p.managed) {
+            return "managed";
+        }
+        if ((p.services && p.services.length > 0) || p.web_url || p.share_url || p.alias || p.pinned) {
+            return "identified";
+        }
+        if (p.netbios_name || p.mdns_name || p.rdns_name || p.http_title) {
+            return "identified";
+        }
+        var dt = String(p.device_type || "").toLowerCase();
+        if (dt && dt !== "unknown device" && dt !== "phone / tablet") {
+            return "identified";
+        }
+        return "unidentified";
+    }
+
+    function isBranchExpanded(groupKey) {
+        if (groupKey === "managed") {
+            return fullRoot.expandManaged;
+        }
+        if (groupKey === "identified") {
+            return fullRoot.expandIdentified;
+        }
+        return fullRoot.expandUnidentified;
+    }
+
+    function toggleBranch(groupKey) {
+        if (groupKey === "managed") {
+            fullRoot.expandManaged = !fullRoot.expandManaged;
+        } else if (groupKey === "identified") {
+            fullRoot.expandIdentified = !fullRoot.expandIdentified;
+        } else if (groupKey === "unidentified") {
+            fullRoot.expandUnidentified = !fullRoot.expandUnidentified;
+        }
+        fullRoot.syncTreeModel();
+    }
+
+    function syncTreeModel() {
+        var savedY = listView.contentY;
+        var list = fullRoot.plasmoidItem.peers || [];
+        var newMap = ({});
+        var buckets = {
+            managed: [],
+            identified: [],
+            unidentified: []
+        };
+        var awakeCounts = {
+            managed: 0,
+            identified: 0,
+            unidentified: 0
+        };
+
+        for (var i = 0; i < list.length; ++i) {
+            var p = list[i];
+            if (!p || !p.id) {
+                continue;
+            }
+            var pid = String(p.id);
+            newMap[pid] = p;
+            var g = fullRoot.classifyGroup(p);
+            buckets[g].push(pid);
+            var st = String(p.state || "");
+            if (st === "awake" || st === "sleeping_soon" || st === "waking" || st === "rebooting") {
+                awakeCounts[g] += 1;
+            }
+        }
+
+        fullRoot.peerMap = newMap;
+        fullRoot.dataRevision += 1;
+
+        var specs = [
+            { key: "managed", title: "Managed Devices (Agent)" },
+            { key: "identified", title: "Identified Devices" },
+            { key: "unidentified", title: "Unidentified Devices" }
+        ];
+        var desired = [];
+        var desiredKeys = ({});
+        for (var s = 0; s < specs.length; ++s) {
+            var gk = specs[s].key;
+            var ids = buckets[gk];
+            if (ids.length === 0) {
+                continue;
+            }
+            var exp = fullRoot.isBranchExpanded(gk);
+            var hKey = "group:" + gk;
+            desiredKeys[hKey] = true;
+            desired.push({
+                rowKey: hKey,
+                rowType: "header",
+                groupKey: gk,
+                title: specs[s].title,
+                count: ids.length,
+                awakeCount: awakeCounts[gk],
+                expanded: exp,
+                peerId: ""
+            });
+            if (exp) {
+                for (var j = 0; j < ids.length; ++j) {
+                    var pKey = "peer:" + ids[j];
+                    desiredKeys[pKey] = true;
+                    desired.push({
+                        rowKey: pKey,
+                        rowType: "peer",
+                        groupKey: gk,
+                        title: "",
+                        count: 0,
+                        awakeCount: 0,
+                        expanded: false,
+                        peerId: ids[j]
+                    });
+                }
+            }
+        }
+
+        // Incrementally patch treeModel in place (never call .clear()) to preserve scroll & delegates
+        for (var r = treeModel.count - 1; r >= 0; --r) {
+            if (!desiredKeys[treeModel.get(r).rowKey]) {
+                treeModel.remove(r);
+            }
+        }
+
+        for (var d = 0; d < desired.length; ++d) {
+            var target = desired[d];
+            var foundIdx = -1;
+            for (var k = d; k < treeModel.count; ++k) {
+                if (treeModel.get(k).rowKey === target.rowKey) {
+                    foundIdx = k;
+                    break;
+                }
+            }
+            if (foundIdx === -1) {
+                treeModel.insert(d, target);
+            } else {
+                if (foundIdx !== d) {
+                    treeModel.move(foundIdx, d, 1);
+                }
+                var cur = treeModel.get(d);
+                if (cur.groupKey !== target.groupKey) {
+                    treeModel.setProperty(d, "groupKey", target.groupKey);
+                }
+                if (cur.title !== target.title) {
+                    treeModel.setProperty(d, "title", target.title);
+                }
+                if (cur.count !== target.count) {
+                    treeModel.setProperty(d, "count", target.count);
+                }
+                if (cur.awakeCount !== target.awakeCount) {
+                    treeModel.setProperty(d, "awakeCount", target.awakeCount);
+                }
+                if (cur.expanded !== target.expanded) {
+                    treeModel.setProperty(d, "expanded", target.expanded);
+                }
+            }
+        }
+
+        if (savedY > 0) {
+            var maxY = Math.max(0, listView.contentHeight - listView.height);
+            listView.contentY = Math.min(savedY, maxY);
+        }
+    }
+
+    ListModel {
+        id: treeModel
+    }
+
+    Connections {
+        target: fullRoot.plasmoidItem
+        function onPeersRevisionChanged() {
+            fullRoot.syncTreeModel();
+        }
+    }
+
+    Component.onCompleted: fullRoot.syncTreeModel()
 
     header: PlasmaExtras.PlasmoidHeading {
         RowLayout {
@@ -29,7 +220,7 @@ PlasmaExtras.Representation {
             PlasmaExtras.Heading {
                 Layout.fillWidth: true
                 level: 3
-                text: "LanPulse v" + (Plasmoid.metaData.version || "0.4.3")
+                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.0")
             }
 
             PlasmaComponents.ToolButton {
@@ -152,31 +343,126 @@ PlasmaExtras.Representation {
 
             ListView {
                 id: listView
-                model: fullRoot.plasmoidItem.peers
+                model: treeModel
                 spacing: Kirigami.Units.smallSpacing
                 clip: true
 
-                delegate: PeerRow {
-                    required property var modelData
-                    width: listView.width
-                    peer: modelData
-                    sleepDelaySec: fullRoot.plasmoidItem.sleepDelaySec
+                delegate: Item {
+                    id: delegateRoot
+                    required property string rowKey
+                    required property string rowType
+                    required property string groupKey
+                    required property string title
+                    required property int count
+                    required property int awakeCount
+                    required property bool expanded
+                    required property string peerId
 
-                    onWakeClicked: fullRoot.plasmoidItem.wakePeer(modelData.id)
-                    onSleepClicked: fullRoot.plasmoidItem.sleepPeer(modelData.id)
-                    onCancelClicked: fullRoot.plasmoidItem.cancelPeerPower(modelData.id)
-                    onLaunchClicked: function(action) { fullRoot.plasmoidItem.launchAction(modelData.id, action); }
-                    onConfirmPowerRequested: function(action) {
-                        fullRoot.pendingActionPeerId = modelData.id;
-                        fullRoot.pendingActionPeerName = modelData.display_name || modelData.name || modelData.id;
-                        fullRoot.pendingAction = action;
+                    width: listView.width
+                    implicitHeight: delegateRoot.rowType === "header"
+                        ? headerRect.implicitHeight
+                        : peerContainer.implicitHeight
+
+                    Rectangle {
+                        id: headerRect
+                        visible: delegateRoot.rowType === "header"
+                        width: parent.width
+                        implicitHeight: headerRow.implicitHeight + Kirigami.Units.smallSpacing * 2
+                        radius: 6
+                        color: headerMouse.containsMouse
+                            ? Qt.rgba(1, 1, 1, 0.10)
+                            : Qt.rgba(1, 1, 1, 0.05)
+                        border.width: 1
+                        border.color: Qt.rgba(1, 1, 1, 0.12)
+
+                        RowLayout {
+                            id: headerRow
+                            anchors.fill: parent
+                            anchors.leftMargin: Kirigami.Units.smallSpacing + 2
+                            anchors.rightMargin: Kirigami.Units.smallSpacing + 2
+                            spacing: 6
+
+                            PlasmaComponents.Label {
+                                font.bold: true
+                                text: delegateRoot.expanded ? "▾" : "▸"
+                            }
+
+                            PlasmaComponents.Label {
+                                Layout.fillWidth: true
+                                elide: Text.ElideRight
+                                font.bold: true
+                                text: delegateRoot.title
+                            }
+
+                            PlasmaComponents.Label {
+                                opacity: 0.72
+                                font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                text: delegateRoot.count + (delegateRoot.awakeCount > 0
+                                    ? " · " + delegateRoot.awakeCount + " awake"
+                                    : "")
+                            }
+                        }
+
+                        MouseArea {
+                            id: headerMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: fullRoot.toggleBranch(delegateRoot.groupKey)
+                        }
+                    }
+
+                    Item {
+                        id: peerContainer
+                        visible: delegateRoot.rowType === "peer"
+                        width: parent.width
+                        implicitHeight: peerLoader.item ? peerLoader.item.implicitHeight : 0
+
+                        Rectangle {
+                            x: 4
+                            width: 2
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            radius: 1
+                            color: Qt.rgba(1, 1, 1, 0.14)
+                        }
+
+                        Loader {
+                            id: peerLoader
+                            anchors.left: parent.left
+                            anchors.leftMargin: 12
+                            anchors.right: parent.right
+                            active: delegateRoot.rowType === "peer"
+                            sourceComponent: peerRowComponent
+                        }
+
+                        Component {
+                            id: peerRowComponent
+                            PeerRow {
+                                readonly property var livePeer: fullRoot.peerForId(delegateRoot.peerId, fullRoot.dataRevision)
+                                width: peerLoader.width
+                                peer: livePeer || ({ id: delegateRoot.peerId, name: "", state: "offline", services: [] })
+                                sleepDelaySec: fullRoot.plasmoidItem.sleepDelaySec
+
+                                onWakeClicked: fullRoot.plasmoidItem.wakePeer(delegateRoot.peerId)
+                                onSleepClicked: fullRoot.plasmoidItem.sleepPeer(delegateRoot.peerId)
+                                onCancelClicked: fullRoot.plasmoidItem.cancelPeerPower(delegateRoot.peerId)
+                                onLaunchClicked: function(action) { fullRoot.plasmoidItem.launchAction(delegateRoot.peerId, action); }
+                                onConfirmPowerRequested: function(action) {
+                                    var cur = livePeer || {};
+                                    fullRoot.pendingActionPeerId = delegateRoot.peerId;
+                                    fullRoot.pendingActionPeerName = cur.display_name || cur.name || delegateRoot.peerId;
+                                    fullRoot.pendingAction = action;
+                                }
+                            }
+                        }
                     }
                 }
 
                 PlasmaExtras.PlaceholderMessage {
                     anchors.centerIn: parent
                     width: parent.width - (Kirigami.Units.largeSpacing * 2)
-                    visible: listView.count === 0 && fullRoot.plasmoidItem.daemonOnline
+                    visible: treeModel.count === 0 && fullRoot.plasmoidItem.daemonOnline
                     text: "No devices discovered yet"
                     helpfulAction: Kirigami.Action {
                         text: "Scan Network"

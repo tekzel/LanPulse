@@ -1,12 +1,16 @@
 """Unit tests for LanPulseMonitor 3-state machine, countdowns, persistence, and notifications."""
 
+import ipaddress
 import tempfile
 import unittest
 from pathlib import Path
 
 from lanpulse.config import AppConfig, PeerStore
-from lanpulse.monitor import LanPulseMonitor
+from lanpulse.monitor import LanPulseMonitor, PeerRecord, classify_peer_group
 from lanpulse.protocol import sign_message
+
+_TEST_SUBNET = ipaddress.IPv4Network("10.0.0.0/24")
+_NEW_SUBNET = ipaddress.IPv4Network("192.168.86.0/24")
 
 
 class FakeClock:
@@ -47,6 +51,8 @@ class TestMonitorStateMachine(unittest.TestCase):
             clock_fn=self.clock,
             broadcast_addrs_fn=lambda: ["10.0.0.255"],
             arp_fn=lambda: [],
+            local_subnets_fn=lambda: [_TEST_SUBNET],
+            sweep_subnets_fn=lambda: [_TEST_SUBNET],
         )
         self.mon.add_state_transition_listener(
             lambda peer, old_s, new_s: self.transitions.append((peer.id, old_s, new_s))
@@ -195,11 +201,226 @@ class TestMonitorStateMachine(unittest.TestCase):
             store=self.store,
             start_network=False,
             clock_fn=self.clock,
+            local_subnets_fn=lambda: [_TEST_SUBNET],
+            sweep_subnets_fn=lambda: [_TEST_SUBNET],
         )
         p = mon2.get_peer("altair1")
         self.assertIsNotNone(p)
         self.assertEqual(p["display_name"], "Main PC")
         self.assertTrue(p["pinned"])
+
+    def test_device_group_classification(self) -> None:
+        self.assertEqual(classify_peer_group(PeerRecord(id="m1", name="altair", managed=True)), "managed")
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i1", name="192.168.86.10", ip="192.168.86.10", services=["ssh"])),
+            "identified",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i2", name="192.168.86.11", ip="192.168.86.11", web_url="http://192.168.86.11")),
+            "identified",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i3", name="SUNRISE", ip="192.168.86.20", device_type="NAS / Storage")),
+            "identified",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i4", name="192.168.86.21", ip="192.168.86.21", alias="Office Plug")),
+            "identified",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i5", name="192.168.86.22", ip="192.168.86.22", pinned=True)),
+            "identified",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i6", name="192.168.86.23", ip="192.168.86.23", mdns_name="printer.local")),
+            "identified",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="u1", name="192.168.86.30", ip="192.168.86.30")),
+            "unidentified",
+        )
+        self.assertEqual(
+            classify_peer_group(
+                PeerRecord(
+                    id="u2",
+                    name="192.168.86.31",
+                    ip="192.168.86.31",
+                    vendor="Espressif Inc.",
+                    device_type="Unknown Device",
+                )
+            ),
+            "unidentified",
+        )
+        self.assertEqual(
+            classify_peer_group(
+                PeerRecord(
+                    id="u3",
+                    name="Phone / Tablet",
+                    ip="192.168.86.32",
+                    vendor="Private / Randomized MAC",
+                    device_type="Phone / Tablet",
+                    randomized_mac=True,
+                )
+            ),
+            "unidentified",
+        )
+
+    def test_out_of_subnet_unmanaged_purged_managed_and_pinned_preserved(self) -> None:
+        self.store.save(
+            [
+                {
+                    "id": "managed-old",
+                    "name": "altair",
+                    "ip": "10.0.0.42",
+                    "mac": "b4:2e:99:33:aa:f6",
+                    "managed": True,
+                    "state": "asleep",
+                },
+                {
+                    "id": "pinned-old",
+                    "name": "Pinned NAS",
+                    "ip": "10.0.0.101",
+                    "mac": "24:5e:be:41:ad:9f",
+                    "managed": False,
+                    "pinned": True,
+                    "state": "offline",
+                },
+                {
+                    "id": "stale-old",
+                    "name": "10.0.0.155",
+                    "ip": "10.0.0.155",
+                    "mac": "aa:bb:cc:dd:ee:55",
+                    "managed": False,
+                    "pinned": False,
+                    "state": "offline",
+                },
+            ]
+        )
+        mon_new = LanPulseMonitor(
+            self.cfg,
+            store=self.store,
+            start_network=False,
+            clock_fn=self.clock,
+            local_subnets_fn=lambda: [_NEW_SUBNET],
+            sweep_subnets_fn=lambda: [_NEW_SUBNET],
+        )
+        self.assertIsNotNone(mon_new.get_peer("managed-old"))
+        self.assertIsNotNone(mon_new.get_peer("pinned-old"))
+        self.assertIsNone(mon_new.get_peer("stale-old"))
+
+    def test_in_subnet_unmanaged_purged_after_failures_and_sweep(self) -> None:
+        pings: dict[str, bool] = {"10.0.0.70": False, "10.0.0.71": False}
+        arps: list[dict[str, str]] = [
+            {"ip": "10.0.0.71", "mac": "aa:bb:cc:00:00:71", "state": "REACHABLE"},
+        ]
+        mon = LanPulseMonitor(
+            self.cfg,
+            store=PeerStore(Path(self.tmpdir.name) / "purge_peers.json"),
+            start_network=False,
+            ping_fn=lambda ip: pings.get(ip, False),
+            clock_fn=self.clock,
+            broadcast_addrs_fn=lambda: ["10.0.0.255"],
+            arp_fn=lambda: arps,
+            local_subnets_fn=lambda: [_TEST_SUBNET],
+            sweep_subnets_fn=lambda: [_TEST_SUBNET],
+        )
+        p = mon.add_manual_peer("old-box", "10.0.0.70", "aa:bb:cc:00:00:70")
+        pid = p["id"]
+        with mon._lock:
+            mon._peers[pid].state = "awake"
+            mon._peers[pid].last_ping_at = self.clock.now - 20
+
+        # 1st failed ping -> still awake
+        mon.tick()
+        self.assertEqual(mon.get_peer(pid)["state"], "awake")
+        # 2nd failed ping -> offline
+        self.clock.advance(20.0)
+        mon.tick()
+        self.assertEqual(mon.get_peer(pid)["state"], "offline")
+        # 3rd failed ping -> purged
+        self.clock.advance(20.0)
+        mon.tick()
+        self.assertIsNone(mon.get_peer(pid))
+
+        # Offline unmanaged peer purged immediately on sweep when unresponsive,
+        # while ping-blocking REACHABLE ARP peer is retained
+        p2 = mon.add_manual_peer("dead-box", "10.0.0.72", "aa:bb:cc:00:00:72")
+        p3 = mon.add_manual_peer("stealth-box", "10.0.0.71", "aa:bb:cc:00:00:71")
+        with mon._lock:
+            mon._peers[p2["id"]].state = "offline"
+            mon._peers[p3["id"]].state = "awake"
+        mon.trigger_discovery(sweep_subnet=True)
+        self.assertIsNone(mon.get_peer(p2["id"]))
+        self.assertIsNotNone(mon.get_peer(p3["id"]))
+
+    def test_same_mac_ip_migration_and_alt_ips_replace(self) -> None:
+        store = PeerStore(Path(self.tmpdir.name) / "migrate.json")
+        store.save(
+            [
+                {
+                    "id": "arp-245ebe41ad9f",
+                    "name": "SUNRISE",
+                    "alias": "Home NAS",
+                    "ip": "10.0.0.101",
+                    "mac": "24:5e:be:41:ad:9f",
+                    "alt_ips": ["10.0.0.102"],
+                    "managed": False,
+                    "state": "awake",
+                    "web_url": "http://10.0.0.101:8080",
+                }
+            ]
+        )
+        mon = LanPulseMonitor(
+            self.cfg,
+            store=store,
+            start_network=False,
+            ping_fn=lambda ip: ip == "192.168.86.40",
+            clock_fn=self.clock,
+            broadcast_addrs_fn=lambda: ["192.168.86.255"],
+            arp_fn=lambda: [
+                {"ip": "192.168.86.40", "mac": "24:5e:be:41:ad:9f", "state": "REACHABLE"}
+            ],
+            local_subnets_fn=lambda: [_NEW_SUBNET],
+            sweep_subnets_fn=lambda: [_NEW_SUBNET],
+        )
+        # Note: startup pruned old 10.0.0.101 unmanaged peer; verify live migration during discovery
+        with mon._lock:
+            from lanpulse.monitor import PeerRecord as PR
+
+            mon._peers["arp-245ebe41ad9f"] = PR(
+                id="arp-245ebe41ad9f",
+                name="10.0.0.101",
+                alias="Home NAS",
+                ip="10.0.0.101",
+                mac="24:5e:be:41:ad:9f",
+                alt_ips=["10.0.0.102"],
+                managed=False,
+                state="awake",
+                web_url="http://10.0.0.101:8080",
+            )
+        # Run trigger_discovery with identify mocked to avoid real network sockets
+        from unittest import mock
+
+        with mock.patch.object(mon, "identify_peer", return_value={"ok": True}):
+            res = mon.trigger_discovery(sweep_subnet=True)
+        self.assertEqual(res["migrated"], 1)
+        nas = mon.get_peer("arp-245ebe41ad9f")
+        self.assertIsNotNone(nas)
+        self.assertEqual(nas["ip"], "192.168.86.40")
+        self.assertEqual(nas["alias"], "Home NAS")
+        self.assertEqual(nas["alt_ips"], [])
+        self.assertEqual(nas["web_url"], "")
+        self.assertIsNone(mon.get_peer("ip-192-168-86-40"))
+
+        # Managed peer all_ips replaces stale alt_ips instead of appending forever
+        mon.handle_packet(
+            self._hb(extra={"ip": "10.0.0.50", "all_ips": ["10.0.0.50", "10.0.0.51"]})
+        )
+        self.assertEqual(mon.get_peer("altair1")["alt_ips"], ["10.0.0.51"])
+        mon.handle_packet(
+            self._hb(extra={"ip": "192.168.86.50", "all_ips": ["192.168.86.50"]})
+        )
+        self.assertEqual(mon.get_peer("altair1")["alt_ips"], [])
 
     def test_client_mode_tracks_only_self(self) -> None:
         client_cfg = AppConfig(role="client", cluster_secret=self.secret, sleep_delay_sec=15)

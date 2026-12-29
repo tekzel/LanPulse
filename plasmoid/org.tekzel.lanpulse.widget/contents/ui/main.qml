@@ -10,6 +10,8 @@ PlasmoidItem {
     switchHeight: Kirigami.Units.gridUnit * 10
 
     property var peers: []
+    property string lastPeersRaw: ""
+    property int peersRevision: 0
     property var summary: ({
         total: 0,
         awake: 0,
@@ -42,14 +44,21 @@ PlasmoidItem {
                 return;
             }
             if (xhr.status === 200) {
+                if (xhr.responseText === root.lastPeersRaw) {
+                    root.daemonOnline = true;
+                    root.lastError = "";
+                    return;
+                }
                 try {
                     var data = JSON.parse(xhr.responseText);
+                    root.lastPeersRaw = xhr.responseText;
                     root.peers = data.peers || [];
                     root.summary = data.summary || root.summary;
                     root.sleepDelaySec = data.sleep_delay_sec !== undefined ? data.sleep_delay_sec : 15;
                     root.updateAvailable = data.update_available || null;
                     root.daemonOnline = true;
                     root.lastError = "";
+                    root.peersRevision += 1;
                 } catch (e) {
                     root.daemonOnline = false;
                     root.lastError = "Invalid API response";

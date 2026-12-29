@@ -1,10 +1,13 @@
 """Unit tests for non-root device identification, hidden peers, and pairing reload."""
 
+import ipaddress
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+_TEST_SUBNET = ipaddress.IPv4Network("10.0.0.0/24")
 
 from lanpulse.config import AppConfig, PeerStore
 from lanpulse.identify import (
@@ -114,7 +117,13 @@ class TestIdentify(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PeerStore(Path(tmp) / "peers.json")
             cfg = AppConfig(role="server", cluster_secret="old-key", show_self_in_list=False)
-            mon = LanPulseMonitor(cfg, store=store, start_network=False)
+            mon = LanPulseMonitor(
+                cfg,
+                store=store,
+                start_network=False,
+                local_subnets_fn=lambda: [_TEST_SUBNET],
+                sweep_subnets_fn=lambda: [_TEST_SUBNET],
+            )
             peer = mon.add_manual_peer("10.0.0.101", "10.0.0.101", "24:5e:be:41:ad:9f")
             pid = peer["id"]
 
@@ -163,6 +172,8 @@ class TestIdentify(unittest.TestCase):
                     {"ip": "10.0.0.137", "mac": "40:d1:33:0b:81:4b", "state": "REACHABLE"},
                     {"ip": "10.0.0.106", "mac": "ca:88:87:bc:45:2e", "state": "REACHABLE"},
                 ],
+                local_subnets_fn=lambda: [_TEST_SUBNET],
+                sweep_subnets_fn=lambda: [_TEST_SUBNET],
             )
             # Pre-existing unmanaged wireless ARP entry for Ruby
             mon.add_manual_peer("10.0.0.137", "10.0.0.137", "40:d1:33:0b:81:4b")
@@ -231,7 +242,11 @@ class TestIdentify(unittest.TestCase):
                 arp_fn=lambda: [
                     # Stale ARP entry for NAS that DID respond to ping
                     {"ip": "10.0.0.101", "mac": "24:5e:be:41:ad:9f", "state": "STALE"},
+                    # Stale ARP entry that did NOT respond to ping must be ignored
+                    {"ip": "10.0.0.199", "mac": "aa:bb:cc:11:22:33", "state": "STALE"},
                 ],
+                local_subnets_fn=lambda: [_TEST_SUBNET],
+                sweep_subnets_fn=lambda: [_TEST_SUBNET],
             )
             res = mon.trigger_discovery(sweep_subnet=True)
             self.assertTrue(res["ok"])
@@ -241,6 +256,9 @@ class TestIdentify(unittest.TestCase):
             self.assertIsNotNone(nas)
             self.assertEqual(nas["state"], "awake")
             self.assertEqual(nas["ip"], "10.0.0.101")
+
+            # Unresponsive STALE ARP entry must NOT be imported
+            self.assertIsNone(mon.get_peer("arp-aabbcc112233"))
 
             # Ping-responding host missing from ARP still gets imported as awake
             fallback = mon.get_peer("ip-10-0-0-120")
@@ -329,7 +347,13 @@ class TestIdentify(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PeerStore(Path(tmp) / "peers.json")
             cfg = AppConfig(role="server", show_self_in_list=False)
-            mon = LanPulseMonitor(cfg, store=store, start_network=False)
+            mon = LanPulseMonitor(
+                cfg,
+                store=store,
+                start_network=False,
+                local_subnets_fn=lambda: [_TEST_SUBNET],
+                sweep_subnets_fn=lambda: [_TEST_SUBNET],
+            )
             peer = mon.add_manual_peer("SUNRISE", "10.0.0.101", "24:5e:be:41:ad:9f")
             pid = peer["id"]
 

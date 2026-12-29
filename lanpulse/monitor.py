@@ -24,6 +24,7 @@ from lanpulse import (
 from lanpulse.config import AppConfig, PeerStore, load_effective_secret
 from lanpulse.identify import IdentificationResult, get_default_gateway, identify_host
 from lanpulse.netinfo import (
+    get_active_local_networks,
     get_broadcast_addresses,
     get_local_host_info,
     get_local_subnets,
@@ -39,6 +40,44 @@ from lanpulse.protocol import (
 )
 
 log = logging.getLogger("lanpulse.monitor")
+
+UNMANAGED_PURGE_FAILURES = 3
+UNMANAGED_OFFLINE_PURGE_FAILURES = 2
+SUBNET_PRUNE_INTERVAL_SEC = 30.0
+_UNIDENTIFIED_DEVICE_TYPES = frozenset({"", "unknown device", "phone / tablet"})
+
+
+def classify_peer_group(peer: "PeerRecord") -> str:
+    """Classify peer into one of 3 UI tree branches: 'managed', 'identified', 'unidentified'."""
+    if peer.managed:
+        return "managed"
+    if peer.services or peer.web_url or peer.share_url:
+        return "identified"
+    if peer.alias.strip() or peer.pinned:
+        return "identified"
+    if peer.netbios_name or peer.mdns_name or peer.rdns_name or peer.http_title:
+        return "identified"
+    if peer.device_type.strip().lower() not in _UNIDENTIFIED_DEVICE_TYPES:
+        return "identified"
+    name_low = peer.name.strip().lower()
+    if (
+        name_low
+        and name_low != peer.ip.strip().lower()
+        and name_low != peer.id.strip().lower()
+        and name_low not in _UNIDENTIFIED_DEVICE_TYPES
+    ):
+        return "identified"
+    return "unidentified"
+
+
+def _is_ip_in_networks(ip: str, nets: list[ipaddress.IPv4Network]) -> bool:
+    if not ip or not nets:
+        return False
+    try:
+        addr = ipaddress.IPv4Address(ip.strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in nets)
 
 
 def _peer_id_from_mac(mac: str) -> str:
@@ -101,6 +140,7 @@ class PeerRecord:
         d = asdict(self)
         d["display_name"] = self.display_name
         d["state_label"] = STATE_LABELS.get(self.state, self.state.title())
+        d["device_group"] = classify_peer_group(self)
         d["countdown_remaining"] = (
             max(0, int(round(self.countdown_until - current)))
             if self.state == "sleeping_soon" and self.countdown_until > 0
@@ -218,6 +258,8 @@ class LanPulseMonitor:
         clock_fn: Callable[[], float] = time.time,
         broadcast_addrs_fn: Callable[[], list[str]] = get_broadcast_addresses,
         arp_fn: Callable[[], list[dict[str, str]]] = read_arp_neighbors,
+        local_subnets_fn: Callable[[], list[ipaddress.IPv4Network]] = get_active_local_networks,
+        sweep_subnets_fn: Callable[[], list[ipaddress.IPv4Network]] = get_local_subnets,
     ) -> None:
         self.config = config
         self.client_mode = (config.role == "client") if client_mode is None else bool(client_mode)
@@ -228,10 +270,13 @@ class LanPulseMonitor:
         self._clock = clock_fn
         self._broadcast_addrs_fn = broadcast_addrs_fn
         self._arp_fn = arp_fn
+        self._local_subnets_fn = local_subnets_fn
+        self._sweep_subnets_fn = sweep_subnets_fn
 
         self._lock = threading.RLock()
         self._sweep_lock = threading.Lock()
         self._last_subnet_sweep = 0.0
+        self._last_subnet_prune = 0.0
         self._session_identified: set[str] = set()
         self._peers: dict[str, PeerRecord] = {}
         self._stop_event = threading.Event()
@@ -248,9 +293,46 @@ class LanPulseMonitor:
 
         self._load_persisted_peers()
         self._seed_self_peer()
+        if not self.client_mode:
+            local_nets = self._safe_local_networks()
+            with self._lock:
+                pruned = self._prune_out_of_subnet_locked(local_nets)
+            if pruned > 0:
+                self._persist_now()
 
         if start_network:
             self.start()
+
+    def _safe_local_networks(self) -> list[ipaddress.IPv4Network]:
+        try:
+            return [n for n in self._local_subnets_fn() if isinstance(n, ipaddress.IPv4Network)]
+        except Exception as exc:
+            log.debug("local_subnets_fn error: %s", exc)
+            return []
+
+    def _prune_out_of_subnet_locked(self, local_nets: list[ipaddress.IPv4Network]) -> int:
+        """Remove unmanaged, non-pinned peers whose IP is outside all active local subnets."""
+        if not local_nets:
+            return 0
+        removed = 0
+        for pid, p in list(self._peers.items()):
+            if (
+                not p.managed
+                and not p.is_self
+                and not p.pinned
+                and p.ip
+                and not _is_ip_in_networks(p.ip, local_nets)
+            ):
+                del self._peers[pid]
+                self._session_identified.discard(pid)
+                self._dirty_persist = True
+                removed += 1
+            elif p.alt_ips:
+                cleaned = [a for a in p.alt_ips if _is_ip_in_networks(a, local_nets)]
+                if cleaned != p.alt_ips:
+                    p.alt_ips = cleaned
+                    self._dirty_persist = True
+        return removed
 
     def add_peers_changed_listener(self, cb: Callable[[], None]) -> None:
         self._on_peers_changed.append(cb)
@@ -576,7 +658,7 @@ class LanPulseMonitor:
                 self._merge_unique(peer.alt_macs, norm_macs, exclude=peer.mac)
             if isinstance(msg.get("all_ips"), list):
                 ips_clean = [str(ri).strip() for ri in msg["all_ips"] if str(ri).strip()]
-                self._merge_unique(peer.alt_ips, ips_clean, exclude=peer.ip)
+                peer.alt_ips = [i for i in dict.fromkeys(ips_clean) if i != peer.ip]
             if self._deduplicate_peers_locked():
                 changed = True
             peer.os_name = str(msg.get("os") or peer.os_name)
@@ -643,6 +725,13 @@ class LanPulseMonitor:
         now = self._clock()
         to_ping: list[tuple[str, str]] = []
         changed = False
+
+        if not self.client_mode and (now - self._last_subnet_prune >= SUBNET_PRUNE_INTERVAL_SEC):
+            self._last_subnet_prune = now
+            local_nets = self._safe_local_networks()
+            with self._lock:
+                if self._prune_out_of_subnet_locked(local_nets) > 0:
+                    changed = True
 
         with self._lock:
             for peer in list(self._peers.values()):
@@ -737,6 +826,18 @@ class LanPulseMonitor:
                             peer.grace_until = post_now + SLEEP_GRACE_SEC
                             if self._set_state(peer, "asleep", post_now):
                                 changed = True
+                        elif not peer.managed and not peer.is_self and not peer.pinned:
+                            if (
+                                (peer.state == "offline" and peer.ping_failures >= UNMANAGED_OFFLINE_PURGE_FAILURES)
+                                or peer.ping_failures >= UNMANAGED_PURGE_FAILURES
+                            ):
+                                self._peers.pop(pid, None)
+                                self._session_identified.discard(pid)
+                                self._dirty_persist = True
+                                changed = True
+                            elif peer.state == "awake" and peer.ping_failures >= 2:
+                                if self._set_state(peer, "offline", post_now):
+                                    changed = True
                         elif peer.state == "awake" and peer.ping_failures >= 2:
                             if self._set_state(peer, "offline", post_now):
                                 changed = True
@@ -758,6 +859,11 @@ class LanPulseMonitor:
                 me = self._peers.get(self.self_id)
                 return [me.to_dict(now=now)] if me is not None else []
         show_self = self.config.show_self_in_list if include_self is None else include_self
+        group_order = {
+            "managed": 0,
+            "identified": 1,
+            "unidentified": 2,
+        }
         state_order = {
             "sleeping_soon": 0,
             "waking": 1,
@@ -776,8 +882,8 @@ class LanPulseMonitor:
             ]
             items.sort(
                 key=lambda p: (
+                    group_order.get(classify_peer_group(p), 9),
                     0 if p.pinned else 1,
-                    0 if p.managed else 1,
                     state_order.get(p.state, 9),
                     p.display_name.lower(),
                 )
@@ -935,14 +1041,38 @@ class LanPulseMonitor:
             if not self._sweep_lock.acquire(blocking=False):
                 return {"ok": True, "already_scanning": True, "broadcast_addrs": addrs}
         try:
+            local_nets = self._safe_local_networks()
+            try:
+                refreshed_info = get_local_host_info(agent_port=self.config.agent_tcp_port)
+            except Exception:
+                refreshed_info = None
+            if refreshed_info and refreshed_info.get("ip") and refreshed_info.get("ip") != "127.0.0.1":
+                self.local_info = refreshed_info
+                with self._lock:
+                    me = self._peers.get(self.self_id)
+                    if me is not None:
+                        me.ip = str(refreshed_info["ip"])
+                        if refreshed_info.get("mac"):
+                            me.mac = str(refreshed_info["mac"])
+                        if isinstance(refreshed_info.get("services"), list):
+                            me.services = list(refreshed_info["services"])
+                        me.wol_enabled = bool(refreshed_info.get("wol_enabled", me.wol_enabled))
+
             responded_ips: set[str] = set()
+            swept_nets: list[ipaddress.IPv4Network] = []
             if sweep_subnet:
                 self._last_subnet_sweep = self._clock()
+                try:
+                    swept_nets = [
+                        n for n in self._sweep_subnets_fn() if isinstance(n, ipaddress.IPv4Network)
+                    ]
+                except Exception as exc:
+                    log.debug("sweep_subnets_fn error: %s", exc)
+                    swept_nets = []
                 hosts: list[str] = []
-                for net in get_local_subnets(max_hosts=256):
-                    if isinstance(net, ipaddress.IPv4Network):
-                        for host in net.hosts():
-                            hosts.append(str(host))
+                for net in swept_nets:
+                    for host in net.hosts():
+                        hosts.append(str(host))
                 if hosts:
                     targets = hosts[:254]
                     with ThreadPoolExecutor(max_workers=64) as pool:
@@ -950,6 +1080,7 @@ class LanPulseMonitor:
                     responded_ips = {ip for ip, ok in results if ok}
 
             imported_ids: list[str] = []
+            migrated_ids: list[str] = []
             now = self._clock()
             local_macs = {
                 m.lower()
@@ -962,51 +1093,202 @@ class LanPulseMonitor:
                 if i
             }
             neighbors = self._arp_fn()
+            active_arp_ips = {
+                e.get("ip", "")
+                for e in neighbors
+                if e.get("ip") and str(e.get("state") or "").upper() in ("REACHABLE", "DELAY", "PROBE")
+            }
             changed_existing = False
             with self._lock:
+                # Migrate any existing unmanaged peer whose MAC now appears at a reachable IP
+                # BEFORE out-of-subnet pruning so aliases/metadata survive subnet changes.
+                unmanaged_by_mac_pre = {
+                    p.mac.lower(): p
+                    for p in self._peers.values()
+                    if not p.managed and p.mac
+                }
+                ip_only_pre = {
+                    p.ip: p
+                    for p in self._peers.values()
+                    if not p.managed and not p.mac and p.ip and p.id.startswith("ip-")
+                }
+                for entry in neighbors:
+                    mac = entry.get("mac", "").lower()
+                    ip = entry.get("ip", "")
+                    arp_state = str(entry.get("state") or "").upper()
+                    is_reachable = (ip in responded_ips) or (
+                        arp_state in ("REACHABLE", "DELAY", "PROBE")
+                    )
+                    if not mac or not ip or not is_reachable:
+                        continue
+                    if local_nets and not _is_ip_in_networks(ip, local_nets):
+                        continue
+                    if mac in local_macs or ip in local_ips:
+                        continue
+                    existing_mac_peer = unmanaged_by_mac_pre.get(mac)
+                    if existing_mac_peer is not None and existing_mac_peer.ip != ip:
+                        ip_dup = ip_only_pre.pop(ip, None)
+                        if ip_dup is not None and ip_dup.id != existing_mac_peer.id:
+                            if ip_dup.alias and not existing_mac_peer.alias:
+                                existing_mac_peer.alias = ip_dup.alias
+                            if ip_dup.pinned and not existing_mac_peer.pinned:
+                                existing_mac_peer.pinned = True
+                            self._peers.pop(ip_dup.id, None)
+                            self._session_identified.discard(ip_dup.id)
+                        old_ip = existing_mac_peer.ip
+                        existing_mac_peer.ip = ip
+                        if existing_mac_peer.name == old_ip:
+                            existing_mac_peer.name = ip
+                        existing_mac_peer.alt_ips = [
+                            a
+                            for a in existing_mac_peer.alt_ips
+                            if a != ip and (not local_nets or _is_ip_in_networks(a, local_nets))
+                        ]
+                        existing_mac_peer.web_url = ""
+                        existing_mac_peer.ping_failures = 0
+                        existing_mac_peer.last_seen = now
+                        self._session_identified.discard(existing_mac_peer.id)
+                        self._set_state(existing_mac_peer, "awake", now)
+                        if existing_mac_peer.id not in migrated_ids:
+                            migrated_ids.append(existing_mac_peer.id)
+                        changed_existing = True
+                        self._dirty_persist = True
+
+                if self._prune_out_of_subnet_locked(local_nets) > 0:
+                    changed_existing = True
+
+                # Wake any existing offline peer that responded to our sweep ping
+                for p in self._peers.values():
+                    if p.ip in responded_ips and p.state == "offline":
+                        p.ping_failures = 0
+                        p.last_seen = now
+                        self._set_state(p, "awake", now)
+                        changed_existing = True
+
+                # Prune or age out inaccessible unmanaged peers within swept subnets
+                if sweep_subnet and swept_nets:
+                    for pid, p in list(self._peers.items()):
+                        if p.managed or p.is_self or p.pinned or not p.ip or p.ip in local_ips:
+                            continue
+                        if not _is_ip_in_networks(p.ip, swept_nets):
+                            continue
+                        if p.ip in responded_ips or p.ip in active_arp_ips:
+                            p.ping_failures = 0
+                            continue
+                        if p.state == "offline" or p.ping_failures >= 2:
+                            del self._peers[pid]
+                            self._session_identified.discard(pid)
+                            self._dirty_persist = True
+                            changed_existing = True
+                        else:
+                            p.ping_failures += 1
+                            if p.ping_failures >= 2:
+                                self._set_state(p, "offline", now)
+                                changed_existing = True
+
                 known_macs: set[str] = set(local_macs)
                 known_ips: set[str] = set(local_ips)
+                unmanaged_by_mac: dict[str, PeerRecord] = {}
+                ip_only_by_ip: dict[str, PeerRecord] = {}
                 for p in self._peers.values():
                     if p.mac:
-                        known_macs.add(p.mac.lower())
+                        m_low = p.mac.lower()
+                        known_macs.add(m_low)
+                        if not p.managed:
+                            unmanaged_by_mac[m_low] = p
                     for am in p.alt_macs:
                         known_macs.add(am.lower())
                     if p.ip:
                         known_ips.add(p.ip)
+                        if not p.managed and not p.mac and p.id.startswith("ip-"):
+                            ip_only_by_ip[p.ip] = p
                     for ai in p.alt_ips:
                         known_ips.add(ai)
-                    # Wake any existing offline peer that responded to our sweep ping
-                    if p.ip in responded_ips and p.state == "offline":
-                        self._set_state(p, "awake", now)
-                        p.last_seen = now
-                        changed_existing = True
 
                 for entry in neighbors:
                     mac = entry.get("mac", "").lower()
                     ip = entry.get("ip", "")
-                    if not mac or not ip or mac in known_macs or ip in known_ips:
+                    arp_state = str(entry.get("state") or "").upper()
+                    is_reachable = (ip in responded_ips) or (
+                        arp_state in ("REACHABLE", "DELAY", "PROBE")
+                    )
+                    if not mac or not ip or not is_reachable:
                         continue
-                    if entry.get("state") in ("FAILED", "INCOMPLETE") and ip not in responded_ips:
+                    if local_nets and not _is_ip_in_networks(ip, local_nets):
+                        continue
+                    if mac in local_macs or ip in local_ips:
+                        continue
+
+                    # MAC IP-migration on existing unmanaged peer (before known_macs skip)
+                    existing_mac_peer = unmanaged_by_mac.get(mac)
+                    if existing_mac_peer is not None:
+                        if existing_mac_peer.ip != ip:
+                            ip_dup = ip_only_by_ip.pop(ip, None)
+                            if ip_dup is not None and ip_dup.id != existing_mac_peer.id:
+                                if ip_dup.alias and not existing_mac_peer.alias:
+                                    existing_mac_peer.alias = ip_dup.alias
+                                if ip_dup.pinned and not existing_mac_peer.pinned:
+                                    existing_mac_peer.pinned = True
+                                self._peers.pop(ip_dup.id, None)
+                                self._session_identified.discard(ip_dup.id)
+                            old_ip = existing_mac_peer.ip
+                            existing_mac_peer.ip = ip
+                            if existing_mac_peer.name == old_ip:
+                                existing_mac_peer.name = ip
+                            existing_mac_peer.alt_ips = [
+                                a
+                                for a in existing_mac_peer.alt_ips
+                                if a != ip and (not local_nets or _is_ip_in_networks(a, local_nets))
+                            ]
+                            existing_mac_peer.web_url = ""
+                            existing_mac_peer.ping_failures = 0
+                            existing_mac_peer.last_seen = now
+                            self._session_identified.discard(existing_mac_peer.id)
+                            self._set_state(existing_mac_peer, "awake", now)
+                            if existing_mac_peer.id not in migrated_ids:
+                                migrated_ids.append(existing_mac_peer.id)
+                            known_ips.add(ip)
+                            changed_existing = True
+                            self._dirty_persist = True
+                        continue
+
+                    # Upgrade ip-* peer when its MAC is now discovered
+                    ip_peer = ip_only_by_ip.pop(ip, None)
+                    if ip_peer is not None and mac not in known_macs:
+                        new_pid = _peer_id_from_mac(mac)
+                        if new_pid not in self._peers:
+                            del self._peers[ip_peer.id]
+                            ip_peer.id = new_pid
+                            ip_peer.mac = mac
+                            self._peers[new_pid] = ip_peer
+                            unmanaged_by_mac[mac] = ip_peer
+                        else:
+                            ip_peer.mac = mac
+                        known_macs.add(mac)
+                        changed_existing = True
+                        self._dirty_persist = True
+                        continue
+
+                    if mac in known_macs or ip in known_ips:
                         continue
                     pid = _peer_id_from_mac(mac)
                     if pid in self._peers:
                         self._peers[pid].ip = ip
                         continue
-                    is_up = (ip in responded_ips) or (
-                        entry.get("state") in ("REACHABLE", "DELAY", "PROBE")
-                    )
-                    self._peers[pid] = PeerRecord(
+                    new_peer = PeerRecord(
                         id=pid,
                         name=ip,
                         ip=ip,
                         mac=mac,
                         managed=False,
                         paired=False,
-                        state="awake" if is_up else "offline",
+                        state="awake",
                         prior_state="offline",
                         state_changed_at=now,
                         last_seen=now,
                     )
+                    self._peers[pid] = new_peer
+                    unmanaged_by_mac[mac] = new_peer
                     known_macs.add(mac)
                     known_ips.add(ip)
                     imported_ids.append(pid)
@@ -1014,6 +1296,8 @@ class LanPulseMonitor:
                 # Also import any ping-responding IP missing from ARP cache (e.g. delayed/routed)
                 for ip in sorted(responded_ips):
                     if ip in known_ips:
+                        continue
+                    if local_nets and not _is_ip_in_networks(ip, local_nets):
                         continue
                     pid = f"ip-{ip.replace('.', '-')}"
                     if pid in self._peers:
@@ -1033,7 +1317,9 @@ class LanPulseMonitor:
                     known_ips.add(ip)
                     imported_ids.append(pid)
 
-                to_identify: list[str] = list(imported_ids)
+                to_identify: list[str] = list(imported_ids) + [
+                    pid for pid in migrated_ids if pid not in imported_ids
+                ]
                 if sweep_subnet:
                     for p in self._peers.values():
                         if (
@@ -1047,20 +1333,20 @@ class LanPulseMonitor:
                             to_identify.append(p.id)
 
             self._flush_transitions()
-            if imported_ids or changed_existing:
+            if imported_ids or migrated_ids or changed_existing:
                 self._emit_changed()
                 self._persist_now()
             if to_identify:
-                # Best-effort non-root identification for new/unrefreshed awake devices
+                # Best-effort non-root identification for new/migrated/unrefreshed awake devices
                 gw = get_default_gateway()
-                imported_set = set(imported_ids)
+                fresh_set = set(imported_ids) | set(migrated_ids)
                 with ThreadPoolExecutor(max_workers=min(3, len(to_identify))) as pool:
                     list(
                         pool.map(
                             lambda pid: self.identify_peer(
                                 pid,
                                 gateway_ip=gw,
-                                preserve_existing_on_empty=(pid not in imported_set),
+                                preserve_existing_on_empty=(pid not in fresh_set),
                             ),
                             to_identify,
                         )
@@ -1068,6 +1354,7 @@ class LanPulseMonitor:
             return {
                 "ok": True,
                 "imported_arp": len(imported_ids),
+                "migrated": len(migrated_ids),
                 "responded_count": len(responded_ips),
                 "broadcast_addrs": addrs,
             }

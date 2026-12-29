@@ -148,6 +148,74 @@ class TestIdentify(unittest.TestCase):
             mon.reload_config(cfg2)
             self.assertEqual(mon.effective_secret(), "new-key")
 
+    def test_wired_wireless_deduplication_and_service_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PeerStore(Path(tmp) / "peers.json")
+            cfg = AppConfig(role="server", cluster_secret="secret-k", show_self_in_list=False)
+            mon = LanPulseMonitor(
+                cfg,
+                store=store,
+                start_network=False,
+                arp_fn=lambda: [
+                    {"ip": "10.0.0.137", "mac": "40:d1:33:0b:81:4b", "state": "REACHABLE"},
+                    {"ip": "10.0.0.106", "mac": "ca:88:87:bc:45:2e", "state": "REACHABLE"},
+                ],
+            )
+            # Pre-existing unmanaged wireless ARP entry for Ruby
+            mon.add_manual_peer("10.0.0.137", "10.0.0.137", "40:d1:33:0b:81:4b")
+            self.assertEqual(len(mon.list_peers()), 1)
+
+            # Ruby sends wired HEARTBEAT advertising both wired & wireless MACs
+            from lanpulse.protocol import sign_message
+
+            hb = sign_message(
+                {
+                    "type": "HEARTBEAT",
+                    "id": "ruby-id",
+                    "name": "ruby",
+                    "ip": "10.0.0.193",
+                    "mac": "48:4d:7e:f3:a9:1e",
+                    "all_macs": ["48:4d:7e:f3:a9:1e", "40:d1:33:0b:81:4b"],
+                    "all_ips": ["10.0.0.193", "10.0.0.137"],
+                    "services": ["ssh", "sftp", "smb", "rdp"],
+                    "state": "awake",
+                },
+                "secret-k",
+            )
+            mon.handle_packet(hb)
+
+            peers = mon.list_peers()
+            self.assertEqual(len(peers), 1)
+            ruby = peers[0]
+            self.assertEqual(ruby["id"], "ruby-id")
+            self.assertEqual(ruby["ip"], "10.0.0.193")
+            self.assertEqual(ruby["mac"], "48:4d:7e:f3:a9:1e")
+            self.assertIn("40:d1:33:0b:81:4b", ruby["alt_macs"])
+
+            # Subsequent ARP discovery must NOT re-import Ruby's wireless entry
+            mon.trigger_discovery(sweep_subnet=False)
+            ids = [p["id"] for p in mon.list_peers()]
+            self.assertIn("ruby-id", ids)
+            self.assertNotIn("arp-40d1330b814b", ids)
+
+            # Identifying a phone with no open ports yields empty services
+            phone = mon.get_peer("arp-ca8887bc452e")
+            self.assertIsNotNone(phone)
+            mon.identify_peer(
+                phone["id"],
+                identify_fn=lambda ip, mac="", gateway_ip=None: IdentificationResult(
+                    ip=ip,
+                    mac=mac,
+                    vendor="Private / Randomized MAC",
+                    randomized_mac=True,
+                    device_type="Phone / Tablet",
+                    suggested_name="Phone / Tablet",
+                    open_ports=[],
+                    identified_at=2000.0,
+                ),
+            )
+            self.assertEqual(mon.get_peer(phone["id"])["services"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

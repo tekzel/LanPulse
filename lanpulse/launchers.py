@@ -88,8 +88,12 @@ def launch_files(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
         return False, "no supported file manager found"
     share_url = str(peer.get("share_url") or "").strip()
     if not share_url:
-        target = _ssh_target(peer, cfg)
-        share_url = f"sftp://{target}"
+        services = {str(s).lower() for s in (peer.get("services") or [])}
+        if "sftp" in services or "smb" not in services:
+            target = _ssh_target(peer, cfg)
+            share_url = f"sftp://{target}"
+        else:
+            share_url = f"smb://{ip}"
     return _spawn([fm, share_url])
 
 

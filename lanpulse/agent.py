@@ -215,6 +215,8 @@ class LanPulseAgent:
             "name": info["name"],
             "ip": info["ip"],
             "mac": info["mac"],
+            "all_macs": info.get("all_macs", []),
+            "all_ips": info.get("all_ips", []),
             "wol_enabled": info["wol_enabled"],
             "os": info["os"],
             "uptime_sec": info["uptime_sec"],

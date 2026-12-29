@@ -9,6 +9,7 @@ from lanpulse.config import AppConfig
 from lanpulse.launchers import (
     _find_saved_remmina_profile,
     _write_generated_remmina_profile,
+    launch_files,
     launch_rdp,
     launch_ssh,
 )
@@ -74,6 +75,16 @@ class TestLaunchers(unittest.TestCase):
             self.assertIn("dynamic_resolution_update=1", text)
             self.assertIn("disableclipboard=0", text)
             self.assertIn("cert_ignore=1", text)
+
+    def test_launch_files_prefers_smb_when_no_sftp(self) -> None:
+        cfg = AppConfig()
+        with mock.patch("lanpulse.launchers.detect_file_manager", return_value="dolphin"), mock.patch(
+            "lanpulse.launchers._spawn", return_value=(True, "ok")
+        ) as spawn:
+            launch_files({"ip": "10.0.0.101", "services": ["smb"]}, cfg)
+            spawn.assert_called_with(["dolphin", "smb://10.0.0.101"])
+            launch_files({"ip": "10.0.0.193", "services": ["ssh", "sftp", "smb"]}, cfg)
+            spawn.assert_called_with(["dolphin", "sftp://10.0.0.193"])
 
 
 if __name__ == "__main__":

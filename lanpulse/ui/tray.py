@@ -237,13 +237,29 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
             sub.addAction(act_sleep)
 
         if state == "awake" and peer.get("ip") and not peer.get("is_self"):
-            sub.addSeparator()
-            act_ssh = make_qaction("SSH Terminal", sub)
-            act_ssh.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "ssh"))
-            sub.addAction(act_ssh)
-            act_files = make_qaction("Open Shared Folder", sub)
-            act_files.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "files"))
-            sub.addAction(act_files)
+            svc_set = {str(s).lower() for s in (peer.get("services") or [])}
+            has_ssh = "ssh" in svc_set
+            has_files = ("sftp" in svc_set) or ("smb" in svc_set) or bool(peer.get("share_url"))
+            has_rdp = "rdp" in svc_set
+            has_web = bool(peer.get("web_url"))
+            if has_ssh or has_files or has_rdp or has_web:
+                sub.addSeparator()
+            if has_ssh:
+                act_ssh = make_qaction("SSH Terminal", sub)
+                act_ssh.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "ssh"))
+                sub.addAction(act_ssh)
+            if has_files:
+                act_files = make_qaction("Open Shared Folder", sub)
+                act_files.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "files"))
+                sub.addAction(act_files)
+            if has_rdp:
+                act_rdp = make_qaction("Connect via RDP", sub)
+                act_rdp.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "rdp"))
+                sub.addAction(act_rdp)
+            if has_web:
+                act_web = make_qaction("Open Web UI", sub)
+                act_web.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "web"))
+                sub.addAction(act_web)
 
     def notify_transition(self, peer: PeerRecord, old_state: str, new_state: str) -> None:
         cfg = self.monitor.config

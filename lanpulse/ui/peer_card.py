@@ -190,12 +190,12 @@ class PeerCard(QtWidgets.QFrame):
             else QtWidgets.QToolButton.InstantPopup
         )
         remote_menu = QtWidgets.QMenu(self.remote_btn)
-        act_rdp = make_qaction("Connect via RDP", self)
-        act_rdp.triggered.connect(lambda: self.launch_requested.emit(self.peer_id, "rdp"))
-        act_vnc = make_qaction("Connect via VNC", self)
-        act_vnc.triggered.connect(lambda: self.launch_requested.emit(self.peer_id, "vnc"))
-        remote_menu.addAction(act_rdp)
-        remote_menu.addAction(act_vnc)
+        self.act_rdp = make_qaction("Connect via RDP", self)
+        self.act_rdp.triggered.connect(lambda: self.launch_requested.emit(self.peer_id, "rdp"))
+        self.act_vnc = make_qaction("Connect via VNC", self)
+        self.act_vnc.triggered.connect(lambda: self.launch_requested.emit(self.peer_id, "vnc"))
+        remote_menu.addAction(self.act_rdp)
+        remote_menu.addAction(self.act_vnc)
         self.remote_btn.setMenu(remote_menu)
         btn_row.addWidget(self.remote_btn)
 
@@ -345,11 +345,23 @@ class PeerCard(QtWidgets.QFrame):
             self.power_menu_btn.setEnabled(False)
 
         online = state in ("awake", "sleeping_soon") and bool(peer.get("ip")) and not is_self
-        self.ssh_btn.setEnabled(online)
-        self.files_btn.setEnabled(online)
-        self.remote_btn.setEnabled(online)
-        self.web_btn.setVisible(bool(peer.get("web_url")))
-        self.web_btn.setEnabled(online and bool(peer.get("web_url")))
+        svc_set = {str(s).lower() for s in (peer.get("services") or [])}
+        has_ssh = "ssh" in svc_set
+        has_files = ("sftp" in svc_set) or ("smb" in svc_set) or bool(peer.get("share_url"))
+        has_rdp = "rdp" in svc_set
+        has_vnc = "vnc" in svc_set
+        has_web = bool(peer.get("web_url"))
+
+        self.ssh_btn.setVisible(has_ssh and not is_self)
+        self.ssh_btn.setEnabled(online and has_ssh)
+        self.files_btn.setVisible(has_files and not is_self)
+        self.files_btn.setEnabled(online and has_files)
+        self.remote_btn.setVisible((has_rdp or has_vnc) and not is_self)
+        self.remote_btn.setEnabled(online and (has_rdp or has_vnc))
+        self.act_rdp.setVisible(has_rdp)
+        self.act_vnc.setVisible(has_vnc)
+        self.web_btn.setVisible(has_web and not is_self)
+        self.web_btn.setEnabled(online and has_web)
         self.identify_btn.setVisible(not managed and not is_self)
         self.identify_btn.setEnabled(bool(peer.get("ip")))
 

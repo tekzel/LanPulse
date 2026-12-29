@@ -52,6 +52,8 @@ class PeerRecord:
     name: str
     ip: str = ""
     mac: str = ""
+    alt_macs: list[str] = field(default_factory=list)
+    alt_ips: list[str] = field(default_factory=list)
     alias: str = ""
     os_name: str = ""
     uptime_sec: int = 0
@@ -113,6 +115,8 @@ class PeerRecord:
             "alias": self.alias,
             "ip": self.ip,
             "mac": self.mac,
+            "alt_macs": self.alt_macs,
+            "alt_ips": self.alt_ips,
             "os_name": self.os_name,
             "services": self.services,
             "wol_enabled": self.wol_enabled,
@@ -153,6 +157,8 @@ class PeerRecord:
             alias=str(raw.get("alias") or ""),
             ip=str(raw.get("ip") or ""),
             mac=str(raw.get("mac") or ""),
+            alt_macs=[str(m).lower() for m in (raw.get("alt_macs") or []) if m],
+            alt_ips=[str(i) for i in (raw.get("alt_ips") or []) if i],
             os_name=str(raw.get("os_name") or ""),
             services=list(raw.get("services") or []),
             wol_enabled=bool(raw.get("wol_enabled", False)),
@@ -279,6 +285,114 @@ class LanPulseMonitor:
                 self._peers[peer.id] = peer
             except (ValueError, TypeError):
                 continue
+        with self._lock:
+            self._deduplicate_peers_locked()
+
+    def _merge_unique(self, target_list: list[str], items: list[str], exclude: str = "") -> None:
+        exc_low = exclude.lower()
+        for item in items:
+            if not item:
+                continue
+            low = item.lower()
+            if low == exc_low:
+                continue
+            if not any(existing.lower() == low for existing in target_list):
+                target_list.append(item)
+
+    def _peer_concrete_names(self, peer: PeerRecord) -> set[str]:
+        names: set[str] = set()
+        for cand in (peer.netbios_name, peer.mdns_name, peer.rdns_name, peer.name):
+            c = cand.strip().lower()
+            if c.endswith(".local"):
+                c = c[:-6]
+            if not c or c == peer.ip.lower():
+                continue
+            # Ignore generic classification labels like "phone / tablet"
+            if c in (
+                "phone / tablet",
+                "unknown device",
+                "network device",
+                "router / gateway",
+                "nas / storage",
+                "printer",
+                "ip camera",
+                "smart tv / media",
+            ):
+                continue
+            if c.startswith("router ("):
+                continue
+            names.add(c)
+        return names
+
+    def _deduplicate_peers_locked(self) -> bool:
+        """Collapse duplicate unmanaged ARP entries into managed or preferred dual-NIC peers."""
+        removed = False
+        managed_peers = [p for p in self._peers.values() if p.managed]
+
+        # 1. Remove unmanaged duplicates matching any managed peer's MACs, IPs, or hostname
+        for mp in managed_peers:
+            mp_macs = {m.lower() for m in ([mp.mac] + list(mp.alt_macs)) if m}
+            mp_ips = {i for i in ([mp.ip] + list(mp.alt_ips)) if i}
+            mp_name = mp.name.strip().lower()
+            if mp_name.endswith(".local"):
+                mp_name = mp_name[:-6]
+            for pid in list(self._peers.keys()):
+                other = self._peers.get(pid)
+                if other is None or other.managed or pid == mp.id:
+                    continue
+                other_mac = other.mac.lower()
+                other_names = self._peer_concrete_names(other)
+                mac_match = bool(other_mac and other_mac in mp_macs)
+                ip_match = bool(other.ip and other.ip in mp_ips)
+                name_match = bool(mp_name and mp_name != mp.ip.lower() and mp_name in other_names)
+                if mac_match or ip_match or name_match:
+                    self._merge_unique(mp.alt_macs, [other_mac] + other.alt_macs, exclude=mp.mac)
+                    self._merge_unique(mp.alt_ips, [other.ip] + other.alt_ips, exclude=mp.ip)
+                    if other.alias and not mp.alias:
+                        mp.alias = other.alias
+                    if other.pinned and not mp.pinned:
+                        mp.pinned = True
+                    del self._peers[pid]
+                    removed = True
+                    self._dirty_persist = True
+
+        # 2. Collapse unmanaged dual-NIC peers sharing the same concrete NetBIOS/mDNS hostname
+        unmanaged = [p for p in self._peers.values() if not p.managed]
+        by_name: dict[str, list[PeerRecord]] = {}
+        for up in unmanaged:
+            for key_name in (up.netbios_name, up.mdns_name):
+                k = key_name.strip().lower()
+                if k.endswith(".local"):
+                    k = k[:-6]
+                if k and k != up.ip.lower():
+                    by_name.setdefault(k, []).append(up)
+                    break
+
+        for group in by_name.values():
+            if len(group) < 2:
+                continue
+            # Prefer non-randomized MAC, then awake, then more open ports, then lowest IP
+            group.sort(
+                key=lambda p: (
+                    1 if p.randomized_mac else 0,
+                    0 if p.state == "awake" else 1,
+                    -len(p.open_ports),
+                    p.ip,
+                )
+            )
+            keeper = group[0]
+            if keeper.id not in self._peers:
+                continue
+            for dup in group[1:]:
+                if dup.id == keeper.id or dup.id not in self._peers:
+                    continue
+                self._merge_unique(keeper.alt_macs, [dup.mac.lower()] + dup.alt_macs, exclude=keeper.mac)
+                self._merge_unique(keeper.alt_ips, [dup.ip] + dup.alt_ips, exclude=keeper.ip)
+                del self._peers[dup.id]
+                removed = True
+                self._dirty_persist = True
+
+        return removed
 
     def _seed_self_peer(self) -> None:
         now = self._clock()
@@ -449,6 +563,19 @@ class LanPulseMonitor:
                     peer.mac = normalize_mac(mac_val)
                 except ValueError:
                     pass
+            if isinstance(msg.get("all_macs"), list):
+                norm_macs: list[str] = []
+                for rm in msg["all_macs"]:
+                    try:
+                        norm_macs.append(normalize_mac(str(rm)))
+                    except ValueError:
+                        continue
+                self._merge_unique(peer.alt_macs, norm_macs, exclude=peer.mac)
+            if isinstance(msg.get("all_ips"), list):
+                ips_clean = [str(ri).strip() for ri in msg["all_ips"] if str(ri).strip()]
+                self._merge_unique(peer.alt_ips, ips_clean, exclude=peer.ip)
+            if self._deduplicate_peers_locked():
+                changed = True
             peer.os_name = str(msg.get("os") or peer.os_name)
             peer.uptime_sec = int(msg.get("uptime_sec") or peer.uptime_sec)
             if isinstance(msg.get("services"), list):
@@ -813,14 +940,34 @@ class LanPulseMonitor:
 
         imported_ids: list[str] = []
         now = self._clock()
-        local_mac = str(self.local_info.get("mac") or "").lower()
+        local_macs = {
+            m.lower()
+            for m in ([str(self.local_info.get("mac") or "")] + list(self.local_info.get("all_macs") or []))
+            if m
+        }
+        local_ips = {
+            str(i)
+            for i in ([str(self.local_info.get("ip") or "")] + list(self.local_info.get("all_ips") or []))
+            if i
+        }
         neighbors = self._arp_fn()
         with self._lock:
-            known_macs = {p.mac.lower() for p in self._peers.values() if p.mac}
+            known_macs: set[str] = set(local_macs)
+            known_ips: set[str] = set(local_ips)
+            for p in self._peers.values():
+                if p.mac:
+                    known_macs.add(p.mac.lower())
+                for am in p.alt_macs:
+                    known_macs.add(am.lower())
+                if p.ip:
+                    known_ips.add(p.ip)
+                for ai in p.alt_ips:
+                    known_ips.add(ai)
+
             for entry in neighbors:
                 mac = entry.get("mac", "").lower()
                 ip = entry.get("ip", "")
-                if not mac or not ip or mac == local_mac or mac in known_macs:
+                if not mac or not ip or mac in known_macs or ip in known_ips:
                     continue
                 if entry.get("state") in ("FAILED", "INCOMPLETE"):
                     continue
@@ -841,6 +988,7 @@ class LanPulseMonitor:
                     last_seen=now,
                 )
                 known_macs.add(mac)
+                known_ips.add(ip)
                 imported_ids.append(pid)
 
         if imported_ids:
@@ -867,12 +1015,17 @@ class LanPulseMonitor:
         peer.identified_at = result.identified_at or self._clock()
         if (not peer.name or peer.name == peer.ip) and result.suggested_name:
             peer.name = result.suggested_name
-        # Merge inferred remote-access services
-        svc_set = set(peer.services)
-        port_services = {22: "ssh", 445: "smb", 3389: "rdp", 5900: "vnc"}
-        for p, sname in port_services.items():
-            if p in result.open_ports:
-                svc_set.add(sname)
+        # Derive accurate service list strictly from open ports detected during identification
+        svc_set: set[str] = set(peer.services) if peer.managed else set()
+        if 22 in result.open_ports:
+            svc_set.add("ssh")
+            svc_set.add("sftp")
+        if 445 in result.open_ports:
+            svc_set.add("smb")
+        if 3389 in result.open_ports:
+            svc_set.add("rdp")
+        if 5900 in result.open_ports:
+            svc_set.add("vnc")
         if result.web_url:
             svc_set.add("web")
         peer.services = sorted(svc_set)
@@ -899,7 +1052,9 @@ class LanPulseMonitor:
             if peer is None:
                 return {"ok": False, "error": "peer removed"}
             self._apply_identification(peer, result)
-            peer_dict = peer.to_dict(now=self._clock())
+            self._deduplicate_peers_locked()
+            still = self._peers.get(peer_id)
+            peer_dict = still.to_dict(now=self._clock()) if still is not None else None
         self._emit_changed()
         self._persist_now()
         return {"ok": True, "peer": peer_dict, "identification": result.to_dict()}
@@ -1041,6 +1196,17 @@ class LanPulseMonitor:
         # Send an initial discovery ping on startup
         try:
             self.trigger_discovery(sweep_subnet=False)
+            if not self.client_mode:
+                with self._lock:
+                    needs_id = [
+                        p.id
+                        for p in self._peers.values()
+                        if not p.managed and not p.hidden and p.ip and p.identified_at <= 0
+                    ]
+                if needs_id:
+                    gw = get_default_gateway()
+                    with ThreadPoolExecutor(max_workers=min(8, len(needs_id))) as pool:
+                        list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), needs_id))
         except Exception:
             pass
         while not self._stop_event.wait(1.0):

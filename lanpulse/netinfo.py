@@ -312,16 +312,64 @@ def read_arp_neighbors() -> list[dict[str, str]]:
     return list(entries.values())
 
 
+def _is_physical_interface(iface: str) -> bool:
+    """Return True for physical Ethernet or Wi-Fi NICs (whether UP or DOWN)."""
+    sys_path = f"/sys/class/net/{iface}"
+    if not os.path.isdir(sys_path):
+        return False
+    for prefix in ("lo", "docker", "br-", "veth", "virbr", "tun", "tap", "tailscale", "wg"):
+        if iface.startswith(prefix):
+            return False
+    return _read_text(f"{sys_path}/type") == "1"
+
+
+def get_all_physical_macs() -> list[str]:
+    """Return all physical NIC MAC addresses (wired Ethernet first), even if disconnected."""
+    wired: list[str] = []
+    wireless: list[str] = []
+    try:
+        for iface in sorted(os.listdir("/sys/class/net")):
+            if not _is_physical_interface(iface):
+                continue
+            mac = _read_text(f"/sys/class/net/{iface}/address").lower()
+            if not mac or mac == "00:00:00:00:00:00":
+                continue
+            if _is_wired_interface(iface):
+                if mac not in wired:
+                    wired.append(mac)
+            else:
+                if mac not in wireless and mac not in wired:
+                    wireless.append(mac)
+    except OSError:
+        pass
+    return wired + wireless
+
+
+def get_all_local_ips() -> list[str]:
+    """Return all active non-loopback IPv4 addresses (wired Ethernet first)."""
+    ips: list[str] = []
+    for iface in get_network_interfaces():
+        if iface.ip and iface.ip not in ips:
+            ips.append(iface.ip)
+    return ips
+
+
 def get_local_host_info(agent_port: int = 47557) -> dict[str, object]:
     """Build local host descriptor dictionary."""
     primary = get_primary_interface()
     iface_name = primary.name if primary else ""
     wol_info = check_wol_status(iface_name) if iface_name else {"wol_ready": False}
+    all_macs = get_all_physical_macs()
+    if primary and primary.mac and primary.mac not in all_macs:
+        all_macs.insert(0, primary.mac)
+    all_ips = get_all_local_ips()
     return {
         "id": get_machine_id(),
         "name": get_hostname(),
         "ip": primary.ip if primary else "127.0.0.1",
         "mac": primary.mac if primary else "",
+        "all_macs": all_macs,
+        "all_ips": all_ips,
         "interface": iface_name,
         "is_wired": primary.is_wired if primary else False,
         "wol_enabled": bool(wol_info.get("wol_ready")),

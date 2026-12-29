@@ -20,6 +20,18 @@ Rectangle {
     readonly property bool canControl: Boolean(peer.managed && peer.paired)
     readonly property int countdownRem: Number(peer.countdown_remaining || 0)
 
+    function hasService(svc) {
+        return Array.isArray(peer.services) && peer.services.indexOf(svc) !== -1;
+    }
+
+    readonly property bool showSsh: hasService("ssh") && !peer.is_self
+    readonly property bool showFiles: (hasService("sftp") || hasService("smb") || Boolean(peer.share_url)) && !peer.is_self
+    readonly property bool showRdp: hasService("rdp") && !peer.is_self
+    readonly property bool showVnc: hasService("vnc") && !peer.is_self
+    readonly property bool showWeb: Boolean(peer.web_url) && !peer.is_self
+    readonly property bool showPowerOverflow: canControl && stateKey === "awake"
+    readonly property bool hasAnyAction: showSsh || showFiles || showRdp || showVnc || showWeb || showPowerOverflow
+
     function stateColor() {
         switch (stateKey) {
             case "awake": return "#22c55e";
@@ -113,32 +125,42 @@ Rectangle {
             }
         }
 
-        // Secondary compact action bar for awake remote hosts
+        // Secondary compact action bar (only shows services that are actually available)
         RowLayout {
             Layout.fillWidth: true
-            visible: (rowRoot.stateKey === "awake" || rowRoot.stateKey === "sleeping_soon") && !peer.is_self
+            visible: (rowRoot.stateKey === "awake" || rowRoot.stateKey === "sleeping_soon") && !peer.is_self && rowRoot.hasAnyAction
             spacing: 4
 
             PlasmaComponents.ToolButton {
+                visible: rowRoot.showSsh
                 text: "SSH"
                 icon.name: "utilities-terminal"
                 onClicked: rowRoot.launchClicked("ssh")
             }
 
             PlasmaComponents.ToolButton {
+                visible: rowRoot.showFiles
                 text: "Files"
                 icon.name: "folder-remote"
                 onClicked: rowRoot.launchClicked("files")
             }
 
             PlasmaComponents.ToolButton {
+                visible: rowRoot.showRdp
                 text: "RDP"
                 icon.name: "preferences-desktop-remote-desktop"
                 onClicked: rowRoot.launchClicked("rdp")
             }
 
             PlasmaComponents.ToolButton {
-                visible: Boolean(peer.web_url)
+                visible: rowRoot.showVnc
+                text: "VNC"
+                icon.name: "preferences-desktop-remote-desktop"
+                onClicked: rowRoot.launchClicked("vnc")
+            }
+
+            PlasmaComponents.ToolButton {
+                visible: rowRoot.showWeb
                 text: "Web"
                 icon.name: "internet-web-browser"
                 onClicked: rowRoot.launchClicked("web")
@@ -147,7 +169,7 @@ Rectangle {
             Item { Layout.fillWidth: true }
 
             PlasmaComponents.ToolButton {
-                visible: rowRoot.canControl && rowRoot.stateKey === "awake"
+                visible: rowRoot.showPowerOverflow
                 icon.name: "system-reboot"
                 PlasmaComponents.ToolTip.text: "Reboot…"
                 PlasmaComponents.ToolTip.visible: hovered
@@ -155,7 +177,7 @@ Rectangle {
             }
 
             PlasmaComponents.ToolButton {
-                visible: rowRoot.canControl && rowRoot.stateKey === "awake"
+                visible: rowRoot.showPowerOverflow
                 icon.name: "system-shutdown"
                 PlasmaComponents.ToolTip.text: "Shutdown…"
                 PlasmaComponents.ToolTip.visible: hovered

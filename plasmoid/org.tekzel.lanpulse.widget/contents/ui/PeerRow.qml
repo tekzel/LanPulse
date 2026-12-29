@@ -21,7 +21,17 @@ Rectangle {
     readonly property int countdownRem: Number(peer.countdown_remaining || 0)
 
     function hasService(svc) {
-        return Array.isArray(peer.services) && peer.services.indexOf(svc) !== -1;
+        var list = peer.services;
+        if (!list || !list.length) {
+            return false;
+        }
+        var target = String(svc).toLowerCase();
+        for (var i = 0; i < list.length; ++i) {
+            if (String(list[i]).toLowerCase() === target) {
+                return true;
+            }
+        }
+        return false;
     }
 
     readonly property bool showSsh: hasService("ssh") && !peer.is_self

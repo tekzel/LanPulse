@@ -166,9 +166,16 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
                 timeout=10,
             )
             if check.returncode == 0:
-                emit(f"$ kpackagetool6 --type Plasma/Applet --upgrade {widget_dir}")
+                emit(f"$ kpackagetool6 --type Plasma/Applet --remove {WIDGET_ID}")
+                subprocess.run(
+                    ["kpackagetool6", "--type", "Plasma/Applet", "--remove", WIDGET_ID],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                emit(f"$ kpackagetool6 --type Plasma/Applet --install {widget_dir}")
                 up = subprocess.run(
-                    ["kpackagetool6", "--type", "Plasma/Applet", "--upgrade", str(widget_dir)],
+                    ["kpackagetool6", "--type", "Plasma/Applet", "--install", str(widget_dir)],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -176,18 +183,34 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
                 )
                 if up.stdout.strip():
                     emit(up.stdout.strip())
-                if up.returncode == 0 and shutil.which("systemctl"):
-                    chk_ps = subprocess.run(
-                        ["systemctl", "--user", "is-active", "--quiet", "plasma-plasmashell.service"],
-                        timeout=5,
-                    )
-                    if chk_ps.returncode == 0:
-                        emit("$ systemctl --user restart plasma-plasmashell.service")
-                        subprocess.run(
-                            ["systemctl", "--user", "restart", "plasma-plasmashell.service"],
+                if up.returncode == 0:
+                    reloaded = False
+                    if shutil.which("systemctl"):
+                        chk_ps = subprocess.run(
+                            ["systemctl", "--user", "is-active", "--quiet", "plasma-plasmashell.service"],
+                            timeout=5,
+                        )
+                        if chk_ps.returncode == 0:
+                            emit("$ systemctl --user restart plasma-plasmashell.service")
+                            subprocess.run(
+                                ["systemctl", "--user", "restart", "plasma-plasmashell.service"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=15,
+                            )
+                            reloaded = True
+                    if (
+                        not reloaded
+                        and shutil.which("plasmashell")
+                        and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+                    ):
+                        emit("$ plasmashell --replace &")
+                        subprocess.Popen(
+                            ["plasmashell", "--replace"],
+                            stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,
-                            timeout=15,
+                            start_new_session=True,
                         )
         except (OSError, subprocess.SubprocessError) as exc:
             emit(f"[WARN] Could not upgrade Plasma widget: {exc}")

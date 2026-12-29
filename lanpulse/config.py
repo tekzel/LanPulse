@@ -114,7 +114,7 @@ class AppConfig:
     rdp_cmd: str = ""
     default_ssh_user: str = ""
     ssh_extra_args: str = "-X"
-    remmina_colordepth: int = 65
+    remmina_colordepth: int = 32
     show_self_in_list: bool = True
     autostart: bool = False
     check_updates_enabled: bool = True
@@ -132,8 +132,8 @@ class AppConfig:
         self.update_check_interval_hours = max(
             1, min(168, int(self.update_check_interval_hours))
         )
-        if int(self.remmina_colordepth) not in (65, 64, 66, 32, 24):
-            self.remmina_colordepth = 65
+        if int(self.remmina_colordepth) not in (32, 64, 65, 66, 24):
+            self.remmina_colordepth = 32
         else:
             self.remmina_colordepth = int(self.remmina_colordepth)
 

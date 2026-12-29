@@ -41,10 +41,18 @@ class TestLaunchers(unittest.TestCase):
     def test_find_and_reuse_saved_remmina_profile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rem_dir = Path(tmp)
+            # Generated lanpulse_*.remmina profiles must be skipped when searching for saved profiles
+            generated = rem_dir / "lanpulse_ruby1.remmina"
+            generated.write_text(
+                "[remmina]\nprotocol=RDP\nserver=10.0.0.193\ncolordepth=65\n",
+                encoding="utf-8",
+            )
             # Unrelated VNC profile should be ignored
             (rem_dir / "vnc.remmina").write_text(
                 "[remmina]\nprotocol=VNC\nserver=10.0.0.193\n", encoding="utf-8"
             )
+            self.assertIsNone(_find_saved_remmina_profile("10.0.0.193", "ruby", "RDP", [rem_dir]))
+
             saved = rem_dir / "ruby_rdp.remmina"
             saved.write_text(
                 "[remmina]\nprotocol=RDP\nserver=10.0.0.193:3389\ncolordepth=64\n",
@@ -64,17 +72,47 @@ class TestLaunchers(unittest.TestCase):
 
     def test_generate_remmina_profile_when_none_saved(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = AppConfig(rdp_cmd="remmina", default_ssh_user="michael", remmina_colordepth=65)
+            cfg = AppConfig(rdp_cmd="remmina", default_ssh_user="michael")
+            self.assertEqual(cfg.remmina_colordepth, 32)
             peer = {"id": "c23d", "name": "ruby", "display_name": "Ruby", "ip": "10.0.0.193"}
-            path = _write_generated_remmina_profile(peer, cfg, cache_dir=Path(tmp))
+            path = _write_generated_remmina_profile(peer, cfg, profile_dir=Path(tmp))
+            self.assertTrue(path.name.startswith("lanpulse_"))
             text = path.read_text(encoding="utf-8")
             self.assertIn("protocol=RDP", text)
             self.assertIn("server=10.0.0.193", text)
             self.assertIn("username=michael", text)
-            self.assertIn("colordepth=65", text)
+            self.assertIn("domain=\n", text)
+            self.assertIn("password=\n", text)
+            self.assertIn("colordepth=32", text)
+            self.assertIn("resolution_mode=2", text)
+            self.assertIn("window_width=1280", text)
+            self.assertIn("window_height=800", text)
+            self.assertIn("window_maximize=0", text)
             self.assertIn("dynamic_resolution_update=1", text)
             self.assertIn("disableclipboard=0", text)
             self.assertIn("cert_ignore=1", text)
+            self.assertIn("ignore-tls-errors=1", text)
+
+    def test_launch_rdp_flatpak_remmina(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_profile = Path(tmp) / "lanpulse_ruby1.remmina"
+            cfg = AppConfig()
+            peer = {"id": "ruby1", "name": "ruby", "ip": "10.0.0.193"}
+            with mock.patch(
+                "lanpulse.launchers.detect_rdp_client", return_value="flatpak:org.remmina.Remmina"
+            ), mock.patch(
+                "lanpulse.launchers._find_saved_remmina_profile", return_value=None
+            ), mock.patch(
+                "lanpulse.launchers._write_generated_remmina_profile", return_value=fake_profile
+            ) as gen_mock, mock.patch(
+                "lanpulse.launchers._spawn", return_value=(True, "ok")
+            ) as spawn:
+                ok, _ = launch_rdp(peer, cfg)
+                self.assertTrue(ok)
+                gen_mock.assert_called_once_with(peer, cfg, is_flatpak=True)
+                spawn.assert_called_once_with(
+                    ["flatpak", "run", "org.remmina.Remmina", "-c", str(fake_profile)]
+                )
 
     def test_launch_files_prefers_smb_when_no_sftp(self) -> None:
         cfg = AppConfig()

@@ -3,7 +3,7 @@
 APP_ID = "org.tekzel.lanpulse"
 WIDGET_ID = "org.tekzel.lanpulse.widget"
 __app_name__ = "LanPulse"
-__version__ = "0.4.2"
+__version__ = "0.4.3"
 __repo_url__ = "https://github.com/tekzel/LanPulse"
 APP_NAME = __app_name__
 VERSION = __version__

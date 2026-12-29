@@ -33,10 +33,32 @@ def detect_file_manager(cfg: AppConfig) -> str:
     return _find_first(["dolphin", "nemo", "nautilus", "thunar", "xdg-open"])
 
 
+def _has_flatpak_remmina() -> bool:
+    if not shutil.which("flatpak"):
+        return False
+    if Path(os.path.expanduser("~/.var/app/org.remmina.Remmina")).is_dir():
+        return True
+    try:
+        res = subprocess.run(
+            ["flatpak", "info", "org.remmina.Remmina"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def detect_rdp_client(cfg: AppConfig) -> str:
     if cfg.rdp_cmd.strip():
         return cfg.rdp_cmd.strip()
-    return _find_first(["krdc", "remmina", "xdg-open"])
+    found = _find_first(["krdc", "remmina"])
+    if found:
+        return found
+    if _has_flatpak_remmina():
+        return "flatpak:org.remmina.Remmina"
+    return _find_first(["xdg-open"])
 
 
 def _spawn(argv: list[str]) -> tuple[bool, str]:
@@ -123,6 +145,8 @@ def _find_saved_remmina_profile(
         if not directory.is_dir():
             continue
         for path in sorted(directory.glob("*.remmina")):
+            if path.name.startswith("lanpulse_"):
+                continue
             parser = configparser.ConfigParser(interpolation=None)
             try:
                 parser.read(path, encoding="utf-8")
@@ -141,28 +165,44 @@ def _find_saved_remmina_profile(
     return None
 
 
-def _write_generated_remmina_profile(
-    peer: dict[str, Any],
-    cfg: AppConfig,
-    cache_dir: Optional[Path] = None,
-) -> Path:
-    """Write a crisp KDE/Wayland-friendly .remmina RDP profile and return its path."""
-    base_cache = (
-        cache_dir
-        if cache_dir is not None
-        else Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
+def _cleanup_legacy_remmina_cache() -> None:
+    legacy_dir = (
+        Path(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"))
         / "lanpulse"
         / "remmina"
     )
-    base_cache.mkdir(parents=True, exist_ok=True)
+    if not legacy_dir.is_dir():
+        return
+    for stale in legacy_dir.glob("*.remmina"):
+        try:
+            stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _write_generated_remmina_profile(
+    peer: dict[str, Any],
+    cfg: AppConfig,
+    is_flatpak: bool = False,
+    profile_dir: Optional[Path] = None,
+) -> Path:
+    """Write a complete minimal .remmina RDP profile in Remmina's readable directory."""
+    if profile_dir is not None:
+        base_dir = profile_dir
+    elif is_flatpak:
+        base_dir = Path(os.path.expanduser("~/.var/app/org.remmina.Remmina/data/remmina"))
+    else:
+        data_home = Path(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"))
+        base_dir = data_home / "remmina"
+    base_dir.mkdir(parents=True, exist_ok=True)
     raw_id = str(peer.get("id") or peer.get("ip") or "host")
     safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw_id)
-    profile_path = base_cache / f"{safe_id}.remmina"
+    profile_path = base_dir / f"lanpulse_{safe_id}.remmina"
 
     display_name = str(peer.get("display_name") or peer.get("name") or peer.get("ip") or "RDP Host")
     ip = str(peer.get("ip") or "")
     username = str(peer.get("ssh_user") or cfg.default_ssh_user or "").strip()
-    colordepth = int(cfg.remmina_colordepth or 65)
+    colordepth = int(cfg.remmina_colordepth or 32)
 
     content = (
         "[remmina]\n"
@@ -170,7 +210,13 @@ def _write_generated_remmina_profile(
         "protocol=RDP\n"
         f"server={ip}\n"
         f"username={username}\n"
+        "domain=\n"
+        "password=\n"
         f"colordepth={colordepth}\n"
+        "resolution_mode=2\n"
+        "window_width=1280\n"
+        "window_height=800\n"
+        "window_maximize=0\n"
         "quality=2\n"
         "viewmode=1\n"
         "scale=1\n"
@@ -179,6 +225,7 @@ def _write_generated_remmina_profile(
         "disableclipboard=0\n"
         "disable_smooth_scaling=0\n"
         "cert_ignore=1\n"
+        "ignore-tls-errors=1\n"
     )
     profile_path.write_text(content, encoding="utf-8")
     try:
@@ -195,11 +242,19 @@ def launch_rdp(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     client = detect_rdp_client(cfg)
     if not client:
         return False, "no supported RDP/VNC client found"
+    is_flatpak = client == "flatpak:org.remmina.Remmina"
     base = client.split()[0].rsplit("/", 1)[-1]
-    if base == "remmina":
+    if is_flatpak or base == "remmina":
+        _cleanup_legacy_remmina_cache()
         host_name = str(peer.get("name") or "")
         saved = _find_saved_remmina_profile(ip, host_name, protocol="RDP")
-        profile = saved if saved is not None else _write_generated_remmina_profile(peer, cfg)
+        profile = (
+            saved
+            if saved is not None
+            else _write_generated_remmina_profile(peer, cfg, is_flatpak=is_flatpak)
+        )
+        if is_flatpak:
+            return _spawn(["flatpak", "run", "org.remmina.Remmina", "-c", str(profile)])
         return _spawn([client, "-c", str(profile)])
     return _spawn([client, f"rdp://{ip}"])
 
@@ -212,6 +267,8 @@ def launch_vnc(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     if not client:
         return False, "no supported RDP/VNC client found"
     url = f"vnc://{ip}"
+    if client == "flatpak:org.remmina.Remmina":
+        return _spawn(["flatpak", "run", "org.remmina.Remmina", "-c", url])
     base = client.split()[0].rsplit("/", 1)[-1]
     if base == "remmina":
         return _spawn([client, "-c", url])

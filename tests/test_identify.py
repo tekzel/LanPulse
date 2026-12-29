@@ -305,6 +305,76 @@ class TestIdentify(unittest.TestCase):
             self.assertEqual(info["web_url"], "")
             self.assertEqual(info["open_ports"], [8008, 8443])
 
+    def test_probe_ports_retries_core_ports_sequentially_after_empty_pass(self) -> None:
+        calls: list[tuple[int, float]] = []
+
+        def fake_flaky(ip, port, timeout):
+            calls.append((port, timeout))
+            # First pass (initial timeout 0.8) fails every port; sequential retry succeeds
+            if timeout < 1.0:
+                return port, False, {}
+            if port in (22, 445):
+                return port, True, {}
+            if port == 8080:
+                return port, True, {"web_valid": "1"}
+            return port, False, {}
+
+        with mock.patch("lanpulse.identify._probe_single_port", side_effect=fake_flaky):
+            info = probe_ports_and_banners("10.0.0.101", timeout=0.8)
+            self.assertEqual(info["open_ports"], [22, 445, 8080])
+            self.assertEqual(info["web_url"], "http://10.0.0.101:8080")
+            self.assertTrue(any(t >= 1.2 for _, t in calls))
+
+    def test_background_identify_preserves_services_on_transient_empty_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PeerStore(Path(tmp) / "peers.json")
+            cfg = AppConfig(role="server", show_self_in_list=False)
+            mon = LanPulseMonitor(cfg, store=store, start_network=False)
+            peer = mon.add_manual_peer("SUNRISE", "10.0.0.101", "24:5e:be:41:ad:9f")
+            pid = peer["id"]
+
+            good_res = IdentificationResult(
+                ip="10.0.0.101",
+                mac="24:5e:be:41:ad:9f",
+                vendor="QNAP Systems, Inc.",
+                device_type="NAS / Storage",
+                suggested_name="SUNRISE",
+                open_ports=[22, 445, 8080],
+                web_url="http://10.0.0.101:8080",
+                identified_at=100.0,
+            )
+            mon.identify_peer(pid, identify_fn=lambda *a, **kw: good_res)
+            self.assertEqual(mon.get_peer(pid)["services"], ["sftp", "smb", "ssh", "web"])
+            mon._session_identified.clear()
+
+            empty_res = IdentificationResult(
+                ip="10.0.0.101",
+                mac="24:5e:be:41:ad:9f",
+                vendor="QNAP Systems, Inc.",
+                device_type="NAS / Storage",
+                suggested_name="SUNRISE",
+                open_ports=[],
+                web_url="",
+                identified_at=200.0,
+            )
+            mon.identify_peer(
+                pid, identify_fn=lambda *a, **kw: empty_res, preserve_existing_on_empty=True
+            )
+            after_bg = mon.get_peer(pid)
+            self.assertEqual(after_bg["open_ports"], [22, 445, 8080])
+            self.assertEqual(after_bg["services"], ["sftp", "smb", "ssh", "web"])
+            self.assertEqual(after_bg["web_url"], "http://10.0.0.101:8080")
+            self.assertNotIn(pid, mon._session_identified)
+
+            # Explicit non-preserving identify updates normally
+            mon.identify_peer(
+                pid, identify_fn=lambda *a, **kw: empty_res, preserve_existing_on_empty=False
+            )
+            after_explicit = mon.get_peer(pid)
+            self.assertEqual(after_explicit["open_ports"], [])
+            self.assertEqual(after_explicit["services"], [])
+            self.assertEqual(after_explicit["web_url"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

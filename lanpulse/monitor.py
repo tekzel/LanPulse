@@ -1053,8 +1053,18 @@ class LanPulseMonitor:
             if to_identify:
                 # Best-effort non-root identification for new/unrefreshed awake devices
                 gw = get_default_gateway()
-                with ThreadPoolExecutor(max_workers=min(8, len(to_identify))) as pool:
-                    list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), to_identify))
+                imported_set = set(imported_ids)
+                with ThreadPoolExecutor(max_workers=min(3, len(to_identify))) as pool:
+                    list(
+                        pool.map(
+                            lambda pid: self.identify_peer(
+                                pid,
+                                gateway_ip=gw,
+                                preserve_existing_on_empty=(pid not in imported_set),
+                            ),
+                            to_identify,
+                        )
+                    )
             return {
                 "ok": True,
                 "imported_arp": len(imported_ids),
@@ -1065,21 +1075,38 @@ class LanPulseMonitor:
             if sweep_subnet:
                 self._sweep_lock.release()
 
-    def _apply_identification(self, peer: PeerRecord, result: IdentificationResult) -> None:
-        peer.vendor = result.vendor
-        peer.device_type = result.device_type
+    def _apply_identification(
+        self,
+        peer: PeerRecord,
+        result: IdentificationResult,
+        *,
+        preserve_existing_on_empty: bool = False,
+    ) -> bool:
+        empty_transient = (
+            preserve_existing_on_empty and (not result.open_ports) and bool(peer.open_ports)
+        )
+        peer.vendor = result.vendor or peer.vendor
+        if result.device_type and (result.device_type != "Unknown Device" or not peer.device_type):
+            peer.device_type = result.device_type
+        if result.netbios_name:
+            peer.netbios_name = result.netbios_name
+        if result.mdns_name:
+            peer.mdns_name = result.mdns_name
+        if result.rdns_name:
+            peer.rdns_name = result.rdns_name
+        peer.randomized_mac = result.randomized_mac
+        if (not peer.name or peer.name == peer.ip) and result.suggested_name:
+            peer.name = result.suggested_name
+
+        if empty_transient:
+            return False
+
         peer.open_ports = list(result.open_ports)
         peer.http_title = result.http_title
         peer.http_server = result.http_server
         peer.ssh_banner = result.ssh_banner
-        peer.netbios_name = result.netbios_name
-        peer.mdns_name = result.mdns_name
-        peer.rdns_name = result.rdns_name
         peer.web_url = result.web_url
-        peer.randomized_mac = result.randomized_mac
         peer.identified_at = result.identified_at or self._clock()
-        if (not peer.name or peer.name == peer.ip) and result.suggested_name:
-            peer.name = result.suggested_name
         # Derive accurate service list strictly from open ports detected during identification
         svc_set: set[str] = set(peer.services) if peer.managed else set()
         if 22 in result.open_ports:
@@ -1094,12 +1121,14 @@ class LanPulseMonitor:
         if result.web_url:
             svc_set.add("web")
         peer.services = sorted(svc_set)
+        return True
 
     def identify_peer(
         self,
         peer_id: str,
         identify_fn: Optional[Callable[..., IdentificationResult]] = None,
         gateway_ip: Optional[str] = None,
+        preserve_existing_on_empty: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             peer = self._peers.get(peer_id)
@@ -1116,8 +1145,11 @@ class LanPulseMonitor:
             peer = self._peers.get(peer_id)
             if peer is None:
                 return {"ok": False, "error": "peer removed"}
-            self._apply_identification(peer, result)
-            self._session_identified.add(peer_id)
+            applied_ports = self._apply_identification(
+                peer, result, preserve_existing_on_empty=preserve_existing_on_empty
+            )
+            if applied_ports:
+                self._session_identified.add(peer_id)
             self._deduplicate_peers_locked()
             still = self._peers.get(peer_id)
             peer_dict = still.to_dict(now=self._clock()) if still is not None else None
@@ -1139,7 +1171,7 @@ class LanPulseMonitor:
             return {"ok": True, "identified": 0}
         gw = get_default_gateway()
         fn = identify_host if identify_fn is None else identify_fn
-        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        with ThreadPoolExecutor(max_workers=min(3, len(targets))) as pool:
             results = list(
                 pool.map(lambda pid: self.identify_peer(pid, identify_fn=fn, gateway_ip=gw), targets)
             )
@@ -1287,7 +1319,7 @@ class LanPulseMonitor:
                     ]
                 if needs_id:
                     gw = get_default_gateway()
-                    with ThreadPoolExecutor(max_workers=min(8, len(needs_id))) as pool:
+                    with ThreadPoolExecutor(max_workers=min(3, len(needs_id))) as pool:
                         list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), needs_id))
                 # Automatically sweep the local subnet in the background so devices
                 # not yet in the ARP cache (e.g. NAS / printers) appear automatically.

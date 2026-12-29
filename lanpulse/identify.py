@@ -93,6 +93,7 @@ DEFAULT_PROBE_PORTS = (
 
 _HTTP_PORTS = (80, 443, 8080, 8443, 5000, 5001, 8000, 8006, 9000, 9090)
 _HTTPS_PORTS = (443, 5001, 8006, 8443)
+_CORE_RETRY_PORTS = (22, 80, 443, 445, 3389, 5900, 8080, 8443)
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SERVER_RE = re.compile(r"^Server:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
@@ -513,9 +514,9 @@ def _probe_single_port(ip: str, port: int, timeout: float) -> tuple[int, bool, d
 def probe_ports_and_banners(
     ip: str,
     ports: tuple[int, ...] = DEFAULT_PROBE_PORTS,
-    timeout: float = 0.45,
+    timeout: float = 0.8,
 ) -> dict[str, Any]:
-    """Probe common LAN TCP ports concurrently and collect SSH/HTTP metadata."""
+    """Probe common LAN TCP ports gently and collect SSH/HTTP metadata."""
     open_ports: list[int] = []
     ssh_banner = ""
     http_title = ""
@@ -532,8 +533,14 @@ def probe_ports_and_banners(
             "web_url": "",
         }
 
-    with ThreadPoolExecutor(max_workers=min(20, len(ports))) as pool:
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(ports)))) as pool:
         results = list(pool.map(lambda p: _probe_single_port(ip, p, timeout), ports))
+
+    # Retry core ports sequentially if the initial burst returned nothing (avoids transient drops)
+    if not any(is_open for _, is_open, _ in results):
+        retry_ports = [p for p in _CORE_RETRY_PORTS if p in ports]
+        retry_timeout = max(timeout * 1.5, 1.2)
+        results = [_probe_single_port(ip, p, retry_timeout) for p in retry_ports]
 
     for port, is_open, meta in results:
         if not is_open:
@@ -674,7 +681,7 @@ def identify_host(
     ip: str,
     mac: str = "",
     gateway_ip: Optional[str] = None,
-    probe_timeout: float = 0.45,
+    probe_timeout: float = 0.8,
 ) -> IdentificationResult:
     """Run non-root multi-signal identification against a single LAN IP/MAC."""
     gw = get_default_gateway() if gateway_ip is None else gateway_ip

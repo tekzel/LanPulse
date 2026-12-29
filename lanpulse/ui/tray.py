@@ -10,6 +10,7 @@ from typing import Any
 from lanpulse import STATE_LABELS, WAKEABLE_STATES
 from lanpulse.monitor import LanPulseMonitor, PeerRecord
 from lanpulse.qt_compat import QtCore, QtGui, QtWidgets, Signal, make_qaction
+from lanpulse.updater import UpdateInfo
 
 
 def build_tray_icon(has_sleeping_soon: bool = False, has_asleep: bool = False) -> QtGui.QIcon:
@@ -68,6 +69,8 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
     show_dashboard_requested = Signal()
     open_settings_requested = Signal()
     scan_requested = Signal()
+    check_updates_requested = Signal()
+    prompt_update_requested = Signal()
     quit_requested = Signal()
     wake_requested = Signal(str)
     sleep_requested = Signal(str)
@@ -77,9 +80,14 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
     def __init__(self, monitor: LanPulseMonitor, parent: QtCore.QObject | None = None) -> None:
         super().__init__(build_tray_icon(), parent)
         self.monitor = monitor
+        self._pending_update: UpdateInfo | None = None
         self.menu = QtWidgets.QMenu()
         self.setContextMenu(self.menu)
         self.activated.connect(self._on_activated)
+        self.refresh()
+
+    def set_available_update(self, info: UpdateInfo | None) -> None:
+        self._pending_update = info
         self.refresh()
 
     def _on_activated(self, reason: Any) -> None:
@@ -133,6 +141,15 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
                 self._add_peer_submenu(peer)
 
         self.menu.addSeparator()
+        if self._pending_update is not None:
+            act_upd = make_qaction(f"Update to v{self._pending_update.latest}…", self.menu)
+            act_upd.triggered.connect(self.prompt_update_requested.emit)
+            self.menu.addAction(act_upd)
+        else:
+            act_chk = make_qaction("Check for Updates", self.menu)
+            act_chk.triggered.connect(self.check_updates_requested.emit)
+            self.menu.addAction(act_chk)
+
         act_settings = make_qaction("Settings…", self.menu)
         act_settings.triggered.connect(self.open_settings_requested.emit)
         self.menu.addAction(act_settings)
@@ -210,6 +227,12 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
             self._send_notification("LanPulse", f"{peer.display_name} shut down.")
         elif new_state == "offline" and cfg.notify_on_offline:
             self._send_notification("LanPulse", f"{peer.display_name} went offline unexpectedly.")
+
+    def notify_update_available(self, info: UpdateInfo) -> None:
+        self._send_notification(
+            "LanPulse Update Available",
+            f"LanPulse v{info.latest} is available (current: v{info.current}). Open LanPulse to update.",
+        )
 
     def _send_notification(self, title: str, body: str, urgent: bool = False) -> None:
         # Prefer notify-send when available for crisp KDE Plasma 6 notifications

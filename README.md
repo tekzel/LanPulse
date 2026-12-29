@@ -49,10 +49,25 @@ Log out/in once so your user picks up membership in the `lanpulse` group (allowi
 ## Running Manually
 
 ```bash
-python3 main.py              # Open dashboard + tray icon
-python3 main.py --minimized  # Start minimized to system tray
-python3 main.py --headless   # Run monitor + localhost API only (no Qt GUI)
+python3 main.py                   # Open dashboard + tray icon
+python3 main.py --minimized       # Start minimized to system tray
+python3 main.py --headless        # Run monitor + localhost API only (no Qt GUI)
+python3 main.py --version         # Print version (e.g. LanPulse 0.1.0)
+python3 main.py --check-update    # Check GitHub for a newer version
+python3 main.py --no-update-check # Skip automatic startup update check
 ```
+
+## Versioning & Updates
+
+LanPulse uses **Semantic Versioning (`MAJOR.MINOR.PATCH`)** starting at **`v0.1.0`**.
+
+- **Automatic Update Check (same as `TekSetup`):** On startup (and every 6 hours while running), LanPulse checks `raw.githubusercontent.com/tekzel/LanPulse/main/lanpulse/__init__.py` for a newer `__version__` (zero API rate limits). Set `LANPULSE_NO_UPDATE_CHECK=1` or uncheck automatic checks in **Settings → General & Power** to disable.
+- **One-Click Self-Update:** When a newer version is available, LanPulse prompts in the dashboard/tray (and shows an update banner in the Plasma 6 widget). Accepting performs a safe fast-forward `git` update from `origin/main`, refreshes installed Plasma widget / desktop launcher files, offers to restart `lanpulse-agent.service` if active, and restarts LanPulse.
+- **Bumping the Version:**
+  ```bash
+  ./scripts/bump-version.sh 0.2.0 --tag
+  git push origin main && git push origin v0.2.0
+  ```
 
 ## Running Tests
 

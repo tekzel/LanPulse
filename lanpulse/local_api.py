@@ -29,10 +29,16 @@ class LocalAPIServer:
         monitor: LanPulseMonitor,
         port: int = LOCAL_API_PORT,
         on_show_ui: Optional[Callable[[], None]] = None,
+        get_update_info: Optional[Callable[[], Optional[dict[str, Any]]]] = None,
+        on_check_update: Optional[Callable[[], None]] = None,
+        on_prompt_update: Optional[Callable[[], None]] = None,
     ) -> None:
         self.monitor = monitor
         self.port = port
         self._on_show_ui = on_show_ui
+        self._get_update_info = get_update_info
+        self._on_check_update = on_check_update
+        self._on_prompt_update = on_prompt_update
         self._server: Optional[_QuietHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -45,6 +51,17 @@ class LocalAPIServer:
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         monitor = self.monitor
         on_show_ui = self._on_show_ui
+        get_update_info = self._get_update_info
+        on_check_update = self._on_check_update
+        on_prompt_update = self._on_prompt_update
+
+        def _update_payload() -> Optional[dict[str, Any]]:
+            if get_update_info is None:
+                return None
+            try:
+                return get_update_info()
+            except Exception:
+                return None
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -88,6 +105,7 @@ class LocalAPIServer:
                             "local": monitor.local_info,
                             "sleep_delay_sec": monitor.config.sleep_delay_sec,
                             "paired_secret_set": bool(monitor.effective_secret()),
+                            "update_available": _update_payload(),
                         },
                     )
                     return
@@ -100,12 +118,14 @@ class LocalAPIServer:
                         200,
                         {
                             "ok": True,
+                            "version": VERSION,
                             "self_id": monitor.self_id,
                             "sleep_delay_sec": monitor.config.sleep_delay_sec,
                             "confirm_reboot": monitor.config.confirm_reboot,
                             "confirm_shutdown": monitor.config.confirm_shutdown,
                             "summary": monitor.get_summary(),
                             "peers": monitor.list_peers(include_self=inc_self),
+                            "update_available": _update_payload(),
                         },
                     )
                     return
@@ -125,6 +145,26 @@ class LocalAPIServer:
                     if on_show_ui is not None:
                         try:
                             on_show_ui()
+                        except Exception as exc:
+                            self._send_json(500, {"ok": False, "error": str(exc)})
+                            return
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if path == "/api/update/check":
+                    if on_check_update is not None:
+                        try:
+                            on_check_update()
+                        except Exception as exc:
+                            self._send_json(500, {"ok": False, "error": str(exc)})
+                            return
+                    self._send_json(200, {"ok": True})
+                    return
+
+                if path == "/api/update/prompt":
+                    if on_prompt_update is not None:
+                        try:
+                            on_prompt_update()
                         except Exception as exc:
                             self._send_json(500, {"ok": False, "error": str(exc)})
                             return

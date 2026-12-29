@@ -48,6 +48,36 @@ PlasmaExtras.Representation {
         anchors.fill: parent
         spacing: Kirigami.Units.smallSpacing
 
+        // Update available banner
+        Rectangle {
+            Layout.fillWidth: true
+            visible: fullRoot.plasmoidItem.updateAvailable !== null
+            radius: 6
+            color: "#2563eb26"
+            border.color: "#3b82f688"
+            implicitHeight: updRow.implicitHeight + Kirigami.Units.smallSpacing * 2
+
+            RowLayout {
+                id: updRow
+                anchors.fill: parent
+                anchors.margins: Kirigami.Units.smallSpacing
+                spacing: Kirigami.Units.smallSpacing
+
+                PlasmaComponents.Label {
+                    Layout.fillWidth: true
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                    text: fullRoot.plasmoidItem.updateAvailable
+                        ? "Update available: v" + fullRoot.plasmoidItem.updateAvailable.latest
+                        : ""
+                }
+
+                PlasmaComponents.Button {
+                    text: "Update"
+                    onClicked: fullRoot.plasmoidItem.promptUpdate()
+                }
+            }
+        }
+
         // Inline error or offline banner
         Rectangle {
             Layout.fillWidth: true

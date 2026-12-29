@@ -7,10 +7,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
-from lanpulse import MAX_SLEEP_DELAY_SEC, MIN_SLEEP_DELAY_SEC
+from lanpulse import MAX_SLEEP_DELAY_SEC, MIN_SLEEP_DELAY_SEC, VERSION
 from lanpulse.config import AppConfig, generate_secret, load_effective_secret
 from lanpulse.netinfo import get_local_host_info
 from lanpulse.qt_compat import QtCore, QtWidgets
+from typing import Callable
 
 
 def _autostart_path() -> Path:
@@ -51,12 +52,14 @@ class SettingsDialog(QtWidgets.QDialog):
         config: AppConfig,
         repo_dir: Path,
         parent: QtWidgets.QWidget | None = None,
+        on_check_updates: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("LanPulse Settings")
         self.setMinimumWidth(500)
         self._orig_config = config
         self._repo_dir = repo_dir
+        self._on_check_updates = on_check_updates
         self._result_config: Optional[AppConfig] = None
 
         self._build_ui()
@@ -95,6 +98,23 @@ class SettingsDialog(QtWidgets.QDialog):
         self.autostart_cb = QtWidgets.QCheckBox("Start LanPulse minimized on login")
         self.autostart_cb.setChecked(self._orig_config.autostart or _autostart_path().exists())
         gen_form.addRow("", self.autostart_cb)
+
+        self.check_updates_cb = QtWidgets.QCheckBox("Automatically check GitHub for updates")
+        self.check_updates_cb.setChecked(self._orig_config.check_updates_enabled)
+        gen_form.addRow("", self.check_updates_cb)
+
+        ver_row = QtWidgets.QHBoxLayout()
+        ver_label = QtWidgets.QLabel(f"v{VERSION}")
+        ver_label.setStyleSheet("color: #94a3b8; font-weight: bold;")
+        ver_row.addWidget(ver_label)
+        check_now_btn = QtWidgets.QPushButton("Check Now")
+        if self._on_check_updates is not None:
+            check_now_btn.clicked.connect(self._on_check_updates)
+        else:
+            check_now_btn.setEnabled(False)
+        ver_row.addWidget(check_now_btn)
+        ver_row.addStretch(1)
+        gen_form.addRow("Current version:", ver_row)
 
         tabs.addTab(gen_tab, "General & Power")
 
@@ -269,6 +289,7 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg.confirm_shutdown = self.confirm_shutdown_cb.isChecked()
         cfg.show_self_in_list = self.show_self_cb.isChecked()
         cfg.autostart = self.autostart_cb.isChecked()
+        cfg.check_updates_enabled = self.check_updates_cb.isChecked()
         cfg.cluster_secret = self.secret_edit.text().strip()
         cfg.notify_enabled = self.notify_enabled_cb.isChecked()
         cfg.notify_on_awake = self.notify_awake_cb.isChecked()

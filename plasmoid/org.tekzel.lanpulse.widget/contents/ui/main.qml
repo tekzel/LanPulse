@@ -18,6 +18,7 @@ PlasmoidItem {
         offline: 0
     })
     property int sleepDelaySec: 15
+    property var updateAvailable: null
     property bool daemonOnline: false
     property string lastError: ""
 
@@ -42,6 +43,7 @@ PlasmoidItem {
                     root.peers = data.peers || [];
                     root.summary = data.summary || root.summary;
                     root.sleepDelaySec = data.sleep_delay_sec !== undefined ? data.sleep_delay_sec : 15;
+                    root.updateAvailable = data.update_available || null;
                     root.daemonOnline = true;
                     root.lastError = "";
                 } catch (e) {
@@ -118,6 +120,10 @@ PlasmoidItem {
 
     function openDashboard() {
         postJson("/api/ui/show", {});
+    }
+
+    function promptUpdate() {
+        postJson("/api/update/prompt", {});
     }
 
     Timer {

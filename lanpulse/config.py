@@ -93,6 +93,9 @@ class AppConfig:
     default_ssh_user: str = ""
     show_self_in_list: bool = True
     autostart: bool = False
+    check_updates_enabled: bool = True
+    update_check_interval_hours: int = 6
+    skipped_version: str = ""
     secret_file: str = DEFAULT_SECRET_FILE
 
     def clamp(self) -> None:
@@ -100,6 +103,9 @@ class AppConfig:
             MIN_SLEEP_DELAY_SEC, min(MAX_SLEEP_DELAY_SEC, int(self.sleep_delay_sec))
         )
         self.poll_interval_sec = max(5, min(300, int(self.poll_interval_sec)))
+        self.update_check_interval_hours = max(
+            1, min(168, int(self.update_check_interval_hours))
+        )
 
     def to_dict(self) -> dict[str, Any]:
         self.clamp()

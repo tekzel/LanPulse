@@ -1,0 +1,291 @@
+"""Version check and safe git self-updater for LanPulse (mirrors TekSetup)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import urllib.request
+from typing import Callable, Optional
+
+from . import APP_ID, WIDGET_ID, __app_name__, __repo_url__, __version__
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REMOTE_INIT_URL = "https://raw.githubusercontent.com/tekzel/LanPulse/main/lanpulse/__init__.py"
+_VERSION_RE = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
+
+
+@dataclass(frozen=True)
+class UpdateInfo:
+    current: str
+    latest: str
+    repo_url: str = __repo_url__
+
+    def to_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class UpdateCheckResult:
+    status: str  # "update_available" | "up_to_date" | "offline" | "disabled"
+    info: Optional[UpdateInfo] = None
+    message: str = ""
+
+
+def parse_version(version_str: str) -> tuple[int, ...]:
+    """Parse a semantic version string (e.g. '0.2.0', 'v1.3.2-rc1') into an integer tuple."""
+    cleaned = version_str.strip().lstrip("vV")
+    parts: list[int] = []
+    for seg in cleaned.split("."):
+        m = re.match(r"(\d+)", seg.strip())
+        if not m:
+            break
+        parts.append(int(m.group(1)))
+    return tuple(parts) if parts else (0,)
+
+
+def is_newer_version(remote: str, local: str) -> bool:
+    """Return True if remote semantic version is strictly greater than local."""
+    r_parts = parse_version(remote)
+    l_parts = parse_version(local)
+    width = max(len(r_parts), len(l_parts))
+    r_padded = r_parts + (0,) * (width - len(r_parts))
+    l_padded = l_parts + (0,) * (width - len(l_parts))
+    return r_padded > l_padded
+
+
+def extract_version_from_source(source: str) -> Optional[str]:
+    """Extract __version__ literal from lanpulse/__init__.py source text."""
+    match = _VERSION_RE.search(source)
+    return match.group(1).strip() if match else None
+
+
+def check_for_update_detailed(
+    timeout: float = 5.0,
+    *,
+    current_version: Optional[str] = None,
+    remote_url: str = REMOTE_INIT_URL,
+    respect_env: bool = True,
+) -> UpdateCheckResult:
+    """Check GitHub main branch for a newer LanPulse version with detailed status."""
+    local_ver = current_version or __version__
+    if respect_env and os.environ.get("LANPULSE_NO_UPDATE_CHECK", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return UpdateCheckResult(
+            status="disabled",
+            info=None,
+            message="Update checks are disabled via LANPULSE_NO_UPDATE_CHECK.",
+        )
+
+    try:
+        req = urllib.request.Request(
+            remote_url,
+            headers={
+                "User-Agent": f"{__app_name__}/{local_ver} (+{__repo_url__})",
+                "Cache-Control": "no-cache",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(16 * 1024).decode("utf-8", errors="replace")
+    except Exception as exc:
+        return UpdateCheckResult(
+            status="offline",
+            info=None,
+            message=f"Could not check for updates: {exc}",
+        )
+
+    remote_ver = extract_version_from_source(body)
+    if not remote_ver:
+        return UpdateCheckResult(
+            status="offline",
+            info=None,
+            message="Could not determine remote version from GitHub.",
+        )
+
+    if is_newer_version(remote_ver, local_ver):
+        info = UpdateInfo(current=local_ver, latest=remote_ver, repo_url=__repo_url__)
+        return UpdateCheckResult(
+            status="update_available",
+            info=info,
+            message=f"{__app_name__} v{remote_ver} is available (current: v{local_ver}).",
+        )
+
+    return UpdateCheckResult(
+        status="up_to_date",
+        info=None,
+        message=f"{__app_name__} v{local_ver} is up to date.",
+    )
+
+
+def check_for_update(
+    timeout: float = 5.0,
+    *,
+    current_version: Optional[str] = None,
+    remote_url: str = REMOTE_INIT_URL,
+    respect_env: bool = True,
+) -> Optional[UpdateInfo]:
+    """Return UpdateInfo if a newer version exists on GitHub main, else None."""
+    result = check_for_update_detailed(
+        timeout=timeout,
+        current_version=current_version,
+        remote_url=remote_url,
+        respect_env=respect_env,
+    )
+    return result.info
+
+
+def _run_git(repo_root: str, args: list[str], timeout: int = 60) -> tuple[int, str]:
+    res = subprocess.run(
+        ["git", "-C", repo_root, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+    )
+    return res.returncode, res.stdout.strip()
+
+
+def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool:
+    """Refresh installed Plasma widget / desktop entry and check if system agent is active."""
+    root = Path(repo_root)
+
+    # Refresh Plasma 6 widget if installed on this machine (e.g. Altair server role)
+    widget_dir = root / "plasmoid" / WIDGET_ID
+    if shutil.which("kpackagetool6") and widget_dir.is_dir():
+        try:
+            check = subprocess.run(
+                ["kpackagetool6", "--type", "Plasma/Applet", "--show", WIDGET_ID],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if check.returncode == 0:
+                emit(f"$ kpackagetool6 --type Plasma/Applet --upgrade {widget_dir}")
+                up = subprocess.run(
+                    ["kpackagetool6", "--type", "Plasma/Applet", "--upgrade", str(widget_dir)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=30,
+                )
+                if up.stdout.strip():
+                    emit(up.stdout.strip())
+        except (OSError, subprocess.SubprocessError) as exc:
+            emit(f"[WARN] Could not upgrade Plasma widget: {exc}")
+
+    # Refresh desktop entry / icons if installed
+    data_dir = Path(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"))
+    desktop_file = data_dir / "applications" / f"{APP_ID}.desktop"
+    install_desktop = root / "install-desktop.sh"
+    if desktop_file.is_file() and install_desktop.is_file():
+        emit(f"$ bash {install_desktop}")
+        try:
+            proc = subprocess.run(
+                ["bash", str(install_desktop)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=30,
+            )
+            if proc.stdout.strip():
+                emit(proc.stdout.strip())
+        except (OSError, subprocess.SubprocessError) as exc:
+            emit(f"[WARN] Could not refresh desktop launcher: {exc}")
+
+    # Detect whether lanpulse-agent.service is active so UI can offer to restart it
+    agent_restart_needed = False
+    if shutil.which("systemctl"):
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "lanpulse-agent.service"],
+                timeout=5,
+            )
+            agent_restart_needed = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            agent_restart_needed = False
+    return agent_restart_needed
+
+
+def apply_self_update(
+    log_cb: Optional[Callable[[str], None]] = None,
+    *,
+    repo_root: str = REPO_ROOT,
+    branch: str = "main",
+    refresh_installs: bool = True,
+) -> tuple[bool, str, bool]:
+    """Safely update a clean LanPulse git checkout from origin/<branch>.
+
+    Returns (ok, message, agent_restart_needed).
+    """
+
+    def _emit(msg: str) -> None:
+        if log_cb is not None:
+            log_cb(msg)
+
+    if not shutil.which("git"):
+        return False, "git is not installed.", False
+
+    if not os.path.exists(os.path.join(repo_root, ".git")):
+        return (
+            False,
+            "This LanPulse installation is not a git checkout. Update manually from GitHub.",
+            False,
+        )
+
+    rc, status_out = _run_git(repo_root, ["status", "--porcelain"])
+    if rc != 0:
+        return False, f"Could not inspect git status: {status_out}", False
+    if status_out:
+        return (
+            False,
+            "Uncommitted local changes detected in LanPulse directory. "
+            "Commit or stash your changes before updating.",
+            False,
+        )
+
+    is_shallow = os.path.isfile(os.path.join(repo_root, ".git", "shallow"))
+    fetch_args = ["fetch", "origin", branch]
+    if is_shallow:
+        fetch_args.extend(["--depth", "1"])
+
+    _emit(f"$ git -C {repo_root} {' '.join(fetch_args)}")
+    rc, fetch_out = _run_git(repo_root, fetch_args)
+    if fetch_out:
+        _emit(fetch_out)
+    if rc != 0:
+        return False, f"git fetch failed: {fetch_out or f'exit {rc}'}", False
+
+    _emit(f"$ git -C {repo_root} merge --ff-only origin/{branch}")
+    rc, merge_out = _run_git(repo_root, ["merge", "--ff-only", f"origin/{branch}"])
+    if merge_out:
+        _emit(merge_out)
+    if rc != 0:
+        _emit(f"Fast-forward merge not possible; resetting clean checkout to origin/{branch}...")
+        rc, reset_out = _run_git(repo_root, ["reset", "--hard", f"origin/{branch}"])
+        if reset_out:
+            _emit(reset_out)
+        if rc != 0:
+            return False, f"git update failed: {reset_out or f'exit {rc}'}", False
+
+    agent_restart_needed = False
+    if refresh_installs:
+        agent_restart_needed = _refresh_local_installs(repo_root, _emit)
+
+    init_path = os.path.join(repo_root, "lanpulse", "__init__.py")
+    new_ver = None
+    if os.path.isfile(init_path):
+        try:
+            with open(init_path, "r", encoding="utf-8", errors="replace") as fh:
+                new_ver = extract_version_from_source(fh.read())
+        except OSError:
+            pass
+
+    if new_ver:
+        return True, f"Updated {__app_name__} to v{new_ver}.", agent_restart_needed
+    return True, f"Updated {__app_name__} successfully.", agent_restart_needed

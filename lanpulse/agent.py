@@ -16,10 +16,12 @@ from typing import Any, Callable, Optional
 
 from lanpulse import (
     AGENT_TCP_PORT,
+    APP_NAME,
     DEFAULT_SECRET_FILE,
     HEARTBEAT_INTERVAL_SEC,
     PROTOCOL_VERSION,
     UDP_PORT,
+    VERSION,
 )
 from lanpulse.config import read_secret_file
 from lanpulse.netinfo import get_broadcast_addresses, get_local_host_info
@@ -603,6 +605,7 @@ class LanPulseAgent:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="LanPulse headless peer agent")
+    parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     parser.add_argument("--secret-file", default=DEFAULT_SECRET_FILE)
     parser.add_argument("--udp-port", type=int, default=UDP_PORT)
     parser.add_argument("--tcp-port", type=int, default=AGENT_TCP_PORT)

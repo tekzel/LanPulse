@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional
 
 from lanpulse import APP_NAME, VERSION
 from lanpulse.launchers import launch_action
@@ -13,6 +13,8 @@ from lanpulse.qt_compat import QtCore, QtWidgets, Signal, Slot, exec_dialog
 from lanpulse.ui.peer_card import PeerCard
 from lanpulse.ui.settings_dialog import PeerEditDialog, SettingsDialog
 from lanpulse.ui.tray import LanPulseTray, build_tray_icon
+from lanpulse.ui.update_dialog import UpdateDialog
+from lanpulse.updater import UpdateCheckResult, UpdateInfo, check_for_update_detailed
 
 
 class MonitorBridge(QtCore.QObject):
@@ -23,6 +25,9 @@ class MonitorBridge(QtCore.QObject):
     show_ui_requested = Signal()
     status_message = Signal(str)
     scan_done = Signal(str)
+    update_check_done = Signal(object, bool)
+    check_update_requested = Signal()
+    prompt_update_requested = Signal()
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -33,6 +38,7 @@ class MainWindow(QtWidgets.QMainWindow):
         monitor: LanPulseMonitor,
         repo_dir: Path | None = None,
         enable_tray: bool = True,
+        skip_update_check: bool = False,
     ) -> None:
         super().__init__()
         self.monitor = monitor
@@ -40,8 +46,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._quitting = False
         self._filter = "all"
         self._cards: dict[str, PeerCard] = {}
+        self._pending_update: Optional[UpdateInfo] = None
+        self._update_check_running = False
+        self._before_restart_cb: Optional[Callable[[], None]] = None
 
-        self.setWindowTitle(f"{APP_NAME} — Network Monitor & WoL")
+        self.setWindowTitle(f"{APP_NAME} v{VERSION} — Network Monitor & WoL")
         self.setWindowIcon(build_tray_icon())
         self.resize(760, 540)
 
@@ -51,6 +60,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge.show_ui_requested.connect(self.raise_dashboard)
         self.bridge.status_message.connect(lambda msg: self.status_bar.showMessage(msg))
         self.bridge.scan_done.connect(self._on_scan_done)
+        self.bridge.update_check_done.connect(self._on_update_check_done)
+        self.bridge.check_update_requested.connect(lambda: self.check_for_updates(manual=True))
+        self.bridge.prompt_update_requested.connect(self.open_update_dialog)
 
         self.monitor.add_peers_changed_listener(lambda: self.bridge.peers_changed.emit())
         self.monitor.add_state_transition_listener(
@@ -65,6 +77,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tray.show_dashboard_requested.connect(self.raise_dashboard)
             self.tray.open_settings_requested.connect(self.open_settings)
             self.tray.scan_requested.connect(self.scan_network)
+            self.tray.check_updates_requested.connect(lambda: self.check_for_updates(manual=True))
+            self.tray.prompt_update_requested.connect(self.open_update_dialog)
             self.tray.quit_requested.connect(self.quit_app)
             self.tray.wake_requested.connect(self._on_wake)
             self.tray.sleep_requested.connect(self._on_sleep)
@@ -77,6 +91,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._countdown_timer.setInterval(1000)
         self._countdown_timer.timeout.connect(self._tick_countdowns)
         self._countdown_timer.start()
+
+        # Periodic update check timer
+        self._update_timer = QtCore.QTimer(self)
+        self._update_timer.setInterval(
+            int(self.monitor.config.update_check_interval_hours) * 3600 * 1000
+        )
+        self._update_timer.timeout.connect(self._periodic_update_check)
+        if self.monitor.config.check_updates_enabled and not skip_update_check:
+            self._update_timer.start()
+            QtCore.QTimer.singleShot(1500, lambda: self.check_for_updates(manual=False))
 
         self.refresh_peers()
 
@@ -115,6 +139,16 @@ class MainWindow(QtWidgets.QMainWindow):
         title_col.addWidget(title)
         title_col.addWidget(subtitle)
         header.addLayout(title_col, 1)
+
+        self.update_btn = QtWidgets.QPushButton("Update available")
+        self.update_btn.setVisible(False)
+        self.update_btn.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: #ffffff; font-weight: bold;"
+            "border: 1px solid #3b82f6; border-radius: 6px; padding: 5px 10px; }"
+            "QPushButton:hover { background-color: #3b82f6; }"
+        )
+        self.update_btn.clicked.connect(self.open_update_dialog)
+        header.addWidget(self.update_btn)
 
         self.scan_btn = QtWidgets.QPushButton("Scan LAN")
         self.scan_btn.clicked.connect(self.scan_network)
@@ -385,12 +419,91 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_bar.showMessage(msg)
         self.refresh_peers()
 
+    def set_before_restart_callback(self, cb: Callable[[], None]) -> None:
+        self._before_restart_cb = cb
+
+    def current_update_dict(self) -> Optional[dict[str, str]]:
+        return self._pending_update.to_dict() if self._pending_update is not None else None
+
+    def _periodic_update_check(self) -> None:
+        if self.monitor.config.check_updates_enabled:
+            self.check_for_updates(manual=False)
+
+    def check_for_updates(self, manual: bool = False) -> None:
+        if self._update_check_running:
+            return
+        self._update_check_running = True
+        if manual:
+            self.status_bar.showMessage("Checking GitHub for updates…")
+
+        def worker() -> None:
+            result = check_for_update_detailed(timeout=5.0, respect_env=not manual)
+            self.bridge.update_check_done.emit(result, manual)
+
+        threading.Thread(target=worker, daemon=True, name="lanpulse-update-check").start()
+
+    def _on_update_check_done(self, result: UpdateCheckResult, manual: bool) -> None:
+        self._update_check_running = False
+        if result.status == "update_available" and result.info is not None:
+            self.set_available_update(result.info, prompt=True, manual=manual)
+            return
+        if manual:
+            self.status_bar.showMessage(result.message)
+            QtWidgets.QMessageBox.information(self, f"{APP_NAME} Updates", result.message)
+
+    def set_available_update(
+        self,
+        info: UpdateInfo,
+        prompt: bool = True,
+        manual: bool = False,
+    ) -> None:
+        self._pending_update = info
+        self.update_btn.setText(f"Update to v{info.latest}")
+        self.update_btn.setVisible(True)
+        self.status_bar.showMessage(f"{APP_NAME} v{info.latest} is available (current: v{info.current})")
+        if self.tray is not None:
+            self.tray.set_available_update(info)
+        if not prompt:
+            return
+        if not manual and info.latest == self.monitor.config.skipped_version:
+            return
+        if manual or self.isVisible():
+            self.open_update_dialog()
+        elif self.tray is not None:
+            self.tray.notify_update_available(info)
+
+    def open_update_dialog(self) -> None:
+        if self._pending_update is None:
+            self.check_for_updates(manual=True)
+            return
+        self.raise_dashboard()
+        dlg = UpdateDialog(
+            self._pending_update,
+            self.repo_dir,
+            on_before_restart=self._before_restart_cb,
+            parent=self,
+        )
+        exec_dialog(dlg)
+        if dlg.skipped:
+            self.monitor.config.skipped_version = self._pending_update.latest
+            self.monitor.config.save()
+            self.status_bar.showMessage(f"Skipped update prompt for v{self._pending_update.latest}.")
+
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.monitor.config, self.repo_dir, self)
+        dlg = SettingsDialog(
+            self.monitor.config,
+            self.repo_dir,
+            self,
+            on_check_updates=lambda: self.check_for_updates(manual=True),
+        )
         if exec_dialog(dlg):
             new_cfg = dlg.result_config()
             if new_cfg is not None:
                 self.monitor.reload_config(new_cfg)
+                if new_cfg.check_updates_enabled:
+                    self._update_timer.start(int(new_cfg.update_check_interval_hours) * 3600 * 1000)
+                else:
+                    self._update_timer.stop()
                 self.refresh_peers()
                 self.status_bar.showMessage("Settings saved.")
 

@@ -216,6 +216,34 @@ class TestIdentify(unittest.TestCase):
             )
             self.assertEqual(mon.get_peer(phone["id"])["services"], [])
 
+    def test_sweep_imports_stale_or_missing_arp_responding_host(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PeerStore(Path(tmp) / "peers.json")
+            cfg = AppConfig(role="server", show_self_in_list=False)
+            mon = LanPulseMonitor(
+                cfg,
+                store=store,
+                start_network=False,
+                ping_fn=lambda ip: ip in ("10.0.0.101", "10.0.0.120"),
+                arp_fn=lambda: [
+                    # Stale ARP entry for NAS that DID respond to ping
+                    {"ip": "10.0.0.101", "mac": "24:5e:be:41:ad:9f", "state": "STALE"},
+                ],
+            )
+            res = mon.trigger_discovery(sweep_subnet=True)
+            self.assertTrue(res["ok"])
+            self.assertGreaterEqual(res["responded_count"], 2)
+
+            nas = mon.get_peer("arp-245ebe41ad9f")
+            self.assertIsNotNone(nas)
+            self.assertEqual(nas["state"], "awake")
+            self.assertEqual(nas["ip"], "10.0.0.101")
+
+            # Ping-responding host missing from ARP still gets imported as awake
+            fallback = mon.get_peer("ip-10-0-0-120")
+            self.assertIsNotNone(fallback)
+            self.assertEqual(fallback["state"], "awake")
+
 
 if __name__ == "__main__":
     unittest.main()

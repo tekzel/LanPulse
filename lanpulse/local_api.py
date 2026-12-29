@@ -139,7 +139,15 @@ class LocalAPIServer:
 
                 if path == "/api/discover":
                     sweep = bool(body.get("sweep", False))
-                    res = monitor.trigger_discovery(sweep_subnet=sweep)
+                    if sweep:
+                        threading.Thread(
+                            target=lambda: monitor.trigger_discovery(sweep_subnet=True),
+                            daemon=True,
+                            name="lanpulse-api-sweep",
+                        ).start()
+                        self._send_json(200, {"ok": True, "scanning": True})
+                        return
+                    res = monitor.trigger_discovery(sweep_subnet=False)
                     self._send_json(200, res)
                     return
 

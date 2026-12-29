@@ -230,6 +230,8 @@ class LanPulseMonitor:
         self._arp_fn = arp_fn
 
         self._lock = threading.RLock()
+        self._sweep_lock = threading.Lock()
+        self._last_subnet_sweep = 0.0
         self._peers: dict[str, PeerRecord] = {}
         self._stop_event = threading.Event()
         self._udp_sock: Optional[socket.socket] = None
@@ -929,76 +931,125 @@ class LanPulseMonitor:
             return {"ok": True, "imported_arp": 0, "broadcast_addrs": addrs}
 
         if sweep_subnet:
-            hosts: list[str] = []
-            for net in get_local_subnets(max_hosts=256):
-                if isinstance(net, ipaddress.IPv4Network):
-                    for host in net.hosts():
-                        hosts.append(str(host))
-            if hosts:
-                with ThreadPoolExecutor(max_workers=24) as pool:
-                    list(pool.map(lambda ip: self._ping_fn(ip), hosts[:254]))
+            if not self._sweep_lock.acquire(blocking=False):
+                return {"ok": True, "already_scanning": True, "broadcast_addrs": addrs}
+        try:
+            responded_ips: set[str] = set()
+            if sweep_subnet:
+                self._last_subnet_sweep = self._clock()
+                hosts: list[str] = []
+                for net in get_local_subnets(max_hosts=256):
+                    if isinstance(net, ipaddress.IPv4Network):
+                        for host in net.hosts():
+                            hosts.append(str(host))
+                if hosts:
+                    targets = hosts[:254]
+                    with ThreadPoolExecutor(max_workers=64) as pool:
+                        results = list(pool.map(lambda ip: (ip, bool(self._ping_fn(ip))), targets))
+                    responded_ips = {ip for ip, ok in results if ok}
 
-        imported_ids: list[str] = []
-        now = self._clock()
-        local_macs = {
-            m.lower()
-            for m in ([str(self.local_info.get("mac") or "")] + list(self.local_info.get("all_macs") or []))
-            if m
-        }
-        local_ips = {
-            str(i)
-            for i in ([str(self.local_info.get("ip") or "")] + list(self.local_info.get("all_ips") or []))
-            if i
-        }
-        neighbors = self._arp_fn()
-        with self._lock:
-            known_macs: set[str] = set(local_macs)
-            known_ips: set[str] = set(local_ips)
-            for p in self._peers.values():
-                if p.mac:
-                    known_macs.add(p.mac.lower())
-                for am in p.alt_macs:
-                    known_macs.add(am.lower())
-                if p.ip:
-                    known_ips.add(p.ip)
-                for ai in p.alt_ips:
-                    known_ips.add(ai)
+            imported_ids: list[str] = []
+            now = self._clock()
+            local_macs = {
+                m.lower()
+                for m in ([str(self.local_info.get("mac") or "")] + list(self.local_info.get("all_macs") or []))
+                if m
+            }
+            local_ips = {
+                str(i)
+                for i in ([str(self.local_info.get("ip") or "")] + list(self.local_info.get("all_ips") or []))
+                if i
+            }
+            neighbors = self._arp_fn()
+            changed_existing = False
+            with self._lock:
+                known_macs: set[str] = set(local_macs)
+                known_ips: set[str] = set(local_ips)
+                for p in self._peers.values():
+                    if p.mac:
+                        known_macs.add(p.mac.lower())
+                    for am in p.alt_macs:
+                        known_macs.add(am.lower())
+                    if p.ip:
+                        known_ips.add(p.ip)
+                    for ai in p.alt_ips:
+                        known_ips.add(ai)
+                    # Wake any existing offline peer that responded to our sweep ping
+                    if p.ip in responded_ips and p.state == "offline":
+                        self._set_state(p, "awake", now)
+                        p.last_seen = now
+                        changed_existing = True
 
-            for entry in neighbors:
-                mac = entry.get("mac", "").lower()
-                ip = entry.get("ip", "")
-                if not mac or not ip or mac in known_macs or ip in known_ips:
-                    continue
-                if entry.get("state") in ("FAILED", "INCOMPLETE"):
-                    continue
-                pid = _peer_id_from_mac(mac)
-                if pid in self._peers:
-                    self._peers[pid].ip = ip
-                    continue
-                self._peers[pid] = PeerRecord(
-                    id=pid,
-                    name=ip,
-                    ip=ip,
-                    mac=mac,
-                    managed=False,
-                    paired=False,
-                    state="awake" if entry.get("state") in ("REACHABLE", "DELAY", "PROBE") else "offline",
-                    prior_state="offline",
-                    state_changed_at=now,
-                    last_seen=now,
-                )
-                known_macs.add(mac)
-                known_ips.add(ip)
-                imported_ids.append(pid)
+                for entry in neighbors:
+                    mac = entry.get("mac", "").lower()
+                    ip = entry.get("ip", "")
+                    if not mac or not ip or mac in known_macs or ip in known_ips:
+                        continue
+                    if entry.get("state") in ("FAILED", "INCOMPLETE") and ip not in responded_ips:
+                        continue
+                    pid = _peer_id_from_mac(mac)
+                    if pid in self._peers:
+                        self._peers[pid].ip = ip
+                        continue
+                    is_up = (ip in responded_ips) or (
+                        entry.get("state") in ("REACHABLE", "DELAY", "PROBE")
+                    )
+                    self._peers[pid] = PeerRecord(
+                        id=pid,
+                        name=ip,
+                        ip=ip,
+                        mac=mac,
+                        managed=False,
+                        paired=False,
+                        state="awake" if is_up else "offline",
+                        prior_state="offline",
+                        state_changed_at=now,
+                        last_seen=now,
+                    )
+                    known_macs.add(mac)
+                    known_ips.add(ip)
+                    imported_ids.append(pid)
 
-        if imported_ids:
-            self._emit_changed()
-            self._persist_now()
-            # Best-effort non-root identification for newly imported ARP neighbors
-            gw = get_default_gateway()
-            with ThreadPoolExecutor(max_workers=min(8, len(imported_ids))) as pool:
-                list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), imported_ids))
-        return {"ok": True, "imported_arp": len(imported_ids), "broadcast_addrs": addrs}
+                # Also import any ping-responding IP missing from ARP cache (e.g. delayed/routed)
+                for ip in sorted(responded_ips):
+                    if ip in known_ips:
+                        continue
+                    pid = f"ip-{ip.replace('.', '-')}"
+                    if pid in self._peers:
+                        continue
+                    self._peers[pid] = PeerRecord(
+                        id=pid,
+                        name=ip,
+                        ip=ip,
+                        mac="",
+                        managed=False,
+                        paired=False,
+                        state="awake",
+                        prior_state="offline",
+                        state_changed_at=now,
+                        last_seen=now,
+                    )
+                    known_ips.add(ip)
+                    imported_ids.append(pid)
+
+            self._flush_transitions()
+            if imported_ids or changed_existing:
+                self._emit_changed()
+                self._persist_now()
+            if imported_ids:
+                # Best-effort non-root identification for newly imported devices
+                gw = get_default_gateway()
+                with ThreadPoolExecutor(max_workers=min(8, len(imported_ids))) as pool:
+                    list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), imported_ids))
+            return {
+                "ok": True,
+                "imported_arp": len(imported_ids),
+                "responded_count": len(responded_ips),
+                "broadcast_addrs": addrs,
+            }
+        finally:
+            if sweep_subnet:
+                self._sweep_lock.release()
 
     def _apply_identification(self, peer: PeerRecord, result: IdentificationResult) -> None:
         peer.vendor = result.vendor
@@ -1124,6 +1175,22 @@ class LanPulseMonitor:
             self._peers[pid] = peer
         self._emit_changed()
         self._persist_now()
+        if ip.strip() and self._threads:
+            def _identify_manual() -> None:
+                try:
+                    self._ping_fn(ip.strip())
+                    if not norm_mac:
+                        for entry in self._arp_fn():
+                            if entry.get("ip") == ip.strip() and entry.get("mac"):
+                                with self._lock:
+                                    p_obj = self._peers.get(pid)
+                                    if p_obj is not None and not p_obj.mac:
+                                        p_obj.mac = entry["mac"].lower()
+                                break
+                    self.identify_peer(pid)
+                except Exception:
+                    pass
+            threading.Thread(target=_identify_manual, daemon=True, name="lanpulse-manual-id").start()
         return peer.to_dict(now=now)
 
     def update_peer(self, peer_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1207,11 +1274,28 @@ class LanPulseMonitor:
                     gw = get_default_gateway()
                     with ThreadPoolExecutor(max_workers=min(8, len(needs_id))) as pool:
                         list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), needs_id))
+                # Automatically sweep the local subnet in the background so devices
+                # not yet in the ARP cache (e.g. NAS / printers) appear automatically.
+                threading.Thread(
+                    target=lambda: self.trigger_discovery(sweep_subnet=True),
+                    daemon=True,
+                    name="lanpulse-initial-sweep",
+                ).start()
         except Exception:
             pass
         while not self._stop_event.wait(1.0):
             try:
                 self.tick()
+                if (
+                    not self.client_mode
+                    and self._last_subnet_sweep > 0
+                    and (self._clock() - self._last_subnet_sweep) >= 300.0
+                ):
+                    threading.Thread(
+                        target=lambda: self.trigger_discovery(sweep_subnet=True),
+                        daemon=True,
+                        name="lanpulse-periodic-sweep",
+                    ).start()
             except Exception as exc:
                 log.debug("monitor tick error: %s", exc)
 

@@ -101,6 +101,7 @@ class LocalAPIServer:
                             "ok": True,
                             "app": APP_NAME,
                             "version": VERSION,
+                            "role": "client" if monitor.client_mode else "server",
                             "self_id": monitor.self_id,
                             "local": monitor.local_info,
                             "sleep_delay_sec": monitor.config.sleep_delay_sec,
@@ -119,6 +120,7 @@ class LocalAPIServer:
                         {
                             "ok": True,
                             "version": VERSION,
+                            "role": "client" if monitor.client_mode else "server",
                             "self_id": monitor.self_id,
                             "sleep_delay_sec": monitor.config.sleep_delay_sec,
                             "confirm_reboot": monitor.config.confirm_reboot,

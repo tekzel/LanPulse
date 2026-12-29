@@ -3,6 +3,7 @@
 import time
 import unittest
 
+from lanpulse.config import derive_secret_from_password
 from lanpulse.protocol import (
     NonceCache,
     build_magic_packet,
@@ -58,6 +59,17 @@ class TestProtocol(unittest.TestCase):
         ok3, reason3 = verify_message(old_msg, secret, nonce_cache=cache, now=now)
         self.assertFalse(ok3)
         self.assertIn("expired", reason3)
+
+    def test_derive_secret_from_password(self) -> None:
+        k1 = derive_secret_from_password("my-home-lan-pass")
+        k2 = derive_secret_from_password("my-home-lan-pass")
+        k3 = derive_secret_from_password("different-pass")
+        self.assertEqual(k1, k2)
+        self.assertNotEqual(k1, k3)
+        self.assertGreaterEqual(len(k1), 40)
+        self.assertNotIn("=", k1)
+        with self.assertRaises(ValueError):
+            derive_secret_from_password("   ")
 
 
 if __name__ == "__main__":

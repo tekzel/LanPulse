@@ -8,7 +8,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from lanpulse import MAX_SLEEP_DELAY_SEC, MIN_SLEEP_DELAY_SEC, VERSION
-from lanpulse.config import AppConfig, generate_secret, load_effective_secret
+from lanpulse.config import (
+    AppConfig,
+    derive_secret_from_password,
+    generate_secret,
+    load_effective_secret,
+)
 from lanpulse.netinfo import get_local_host_info
 from lanpulse.qt_compat import QtCore, QtWidgets
 from typing import Callable
@@ -74,6 +79,14 @@ class SettingsDialog(QtWidgets.QDialog):
         gen_form = QtWidgets.QFormLayout(gen_tab)
         gen_form.setSpacing(10)
 
+        self.role_combo = QtWidgets.QComboBox()
+        self.role_combo.addItem("Server (Monitor & Control LAN)", "server")
+        self.role_combo.addItem("Client (This PC Status & Sleep Cancel Only)", "client")
+        idx = self.role_combo.findData(self._orig_config.role)
+        self.role_combo.setCurrentIndex(max(0, idx))
+        self.role_combo.setToolTip("Restart LanPulse after changing role.")
+        gen_form.addRow("Mode / role:", self.role_combo)
+
         self.sleep_delay_spin = QtWidgets.QSpinBox()
         self.sleep_delay_spin.setRange(MIN_SLEEP_DELAY_SEC, MAX_SLEEP_DELAY_SEC)
         self.sleep_delay_spin.setSuffix(" seconds")
@@ -124,12 +137,44 @@ class SettingsDialog(QtWidgets.QDialog):
         sec_layout.setSpacing(10)
 
         intro = QtWidgets.QLabel(
-            "All paired PCs share the same cluster secret key to authenticate\n"
-            "state announcements and remote Sleep / Reboot / Shutdown commands."
+            "Enter the same <b>Pairing Password</b> on every PC to automatically derive an identical "
+            "256-bit cluster key — no copying or pasting long keys required. "
+            "Only the derived key is stored on disk; the plaintext password is never saved."
         )
         intro.setWordWrap(True)
         sec_layout.addWidget(intro)
 
+        pw_group = QtWidgets.QGroupBox("Pair with Password (Recommended)")
+        pw_layout = QtWidgets.QVBoxLayout(pw_group)
+        pw_row = QtWidgets.QHBoxLayout()
+        self.password_edit = QtWidgets.QLineEdit()
+        self.password_edit.setEchoMode(
+            QtWidgets.QLineEdit.EchoMode.Password
+            if hasattr(QtWidgets.QLineEdit, "EchoMode")
+            else QtWidgets.QLineEdit.Password
+        )
+        self.password_edit.setPlaceholderText("Enter a shared pairing password…")
+        pw_row.addWidget(self.password_edit, 1)
+
+        self.pw_reveal_btn = QtWidgets.QPushButton("Show")
+        self.pw_reveal_btn.setCheckable(True)
+        self.pw_reveal_btn.toggled.connect(self._toggle_password_visibility)
+        pw_row.addWidget(self.pw_reveal_btn)
+        pw_layout.addLayout(pw_row)
+
+        pw_actions = QtWidgets.QHBoxLayout()
+        derive_btn = QtWidgets.QPushButton("Derive Key")
+        derive_btn.clicked.connect(self._derive_from_password)
+        derive_apply_btn = QtWidgets.QPushButton("Derive & Apply to Local Agent…")
+        derive_apply_btn.clicked.connect(self._derive_and_apply_to_agent)
+        pw_actions.addWidget(derive_btn)
+        pw_actions.addWidget(derive_apply_btn)
+        pw_actions.addStretch(1)
+        pw_layout.addLayout(pw_actions)
+        sec_layout.addWidget(pw_group)
+
+        key_group = QtWidgets.QGroupBox("Derived / Raw Cluster Key")
+        key_layout = QtWidgets.QVBoxLayout(key_group)
         key_row = QtWidgets.QHBoxLayout()
         self.secret_edit = QtWidgets.QLineEdit()
         self.secret_edit.setEchoMode(
@@ -137,7 +182,7 @@ class SettingsDialog(QtWidgets.QDialog):
             if hasattr(QtWidgets.QLineEdit, "EchoMode")
             else QtWidgets.QLineEdit.Password
         )
-        self.secret_edit.setPlaceholderText("Paste or generate a shared secret key…")
+        self.secret_edit.setPlaceholderText("Derived automatically or paste a key…")
         self.secret_edit.setText(load_effective_secret(self._orig_config))
         key_row.addWidget(self.secret_edit, 1)
 
@@ -145,10 +190,10 @@ class SettingsDialog(QtWidgets.QDialog):
         self.reveal_btn.setCheckable(True)
         self.reveal_btn.toggled.connect(self._toggle_secret_visibility)
         key_row.addWidget(self.reveal_btn)
-        sec_layout.addLayout(key_row)
+        key_layout.addLayout(key_row)
 
         key_actions = QtWidgets.QHBoxLayout()
-        gen_btn = QtWidgets.QPushButton("Generate New Key")
+        gen_btn = QtWidgets.QPushButton("Generate Random Key")
         gen_btn.clicked.connect(lambda: self.secret_edit.setText(generate_secret()))
         copy_btn = QtWidgets.QPushButton("Copy Key")
         copy_btn.clicked.connect(self._copy_secret)
@@ -158,7 +203,8 @@ class SettingsDialog(QtWidgets.QDialog):
         key_actions.addWidget(copy_btn)
         key_actions.addWidget(apply_agent_btn)
         key_actions.addStretch(1)
-        sec_layout.addLayout(key_actions)
+        key_layout.addLayout(key_actions)
+        sec_layout.addWidget(key_group)
 
         self.agent_status_label = QtWidgets.QLabel(f"Agent key file: {self._orig_config.secret_file}")
         self.agent_status_label.setStyleSheet("color: #94a3b8;")
@@ -243,6 +289,32 @@ class SettingsDialog(QtWidgets.QDialog):
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
 
+    def _toggle_password_visibility(self, checked: bool) -> None:
+        self.pw_reveal_btn.setText("Hide" if checked else "Show")
+        mode = (
+            (QtWidgets.QLineEdit.EchoMode.Normal if checked else QtWidgets.QLineEdit.EchoMode.Password)
+            if hasattr(QtWidgets.QLineEdit, "EchoMode")
+            else (QtWidgets.QLineEdit.Normal if checked else QtWidgets.QLineEdit.Password)
+        )
+        self.password_edit.setEchoMode(mode)
+
+    def _derive_from_password(self) -> bool:
+        pw = self.password_edit.text()
+        if not pw.strip():
+            QtWidgets.QMessageBox.warning(self, "LanPulse", "Enter a pairing password first.")
+            return False
+        derived = derive_secret_from_password(pw)
+        self.secret_edit.setText(derived)
+        self.agent_status_label.setText(
+            "Derived 256-bit cluster key from password (click Save or Apply to Local Agent)."
+        )
+        return True
+
+    def _derive_and_apply_to_agent(self) -> None:
+        if not self._derive_from_password():
+            return
+        self._apply_to_local_agent()
+
     def _toggle_secret_visibility(self, checked: bool) -> None:
         self.reveal_btn.setText("Hide" if checked else "Show")
         mode = (
@@ -284,13 +356,17 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _on_save(self) -> None:
         cfg = AppConfig.from_dict(self._orig_config.to_dict())
+        cfg.role = str(self.role_combo.currentData() or "server")
         cfg.sleep_delay_sec = self.sleep_delay_spin.value()
         cfg.confirm_reboot = self.confirm_reboot_cb.isChecked()
         cfg.confirm_shutdown = self.confirm_shutdown_cb.isChecked()
         cfg.show_self_in_list = self.show_self_cb.isChecked()
         cfg.autostart = self.autostart_cb.isChecked()
         cfg.check_updates_enabled = self.check_updates_cb.isChecked()
-        cfg.cluster_secret = self.secret_edit.text().strip()
+        if self.password_edit.text().strip():
+            cfg.cluster_secret = derive_secret_from_password(self.password_edit.text())
+        else:
+            cfg.cluster_secret = self.secret_edit.text().strip()
         cfg.notify_enabled = self.notify_enabled_cb.isChecked()
         cfg.notify_on_awake = self.notify_awake_cb.isChecked()
         cfg.notify_on_asleep = self.notify_asleep_cb.isChecked()

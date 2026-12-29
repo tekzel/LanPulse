@@ -77,9 +77,15 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
     cancel_requested = Signal(str)
     launch_requested = Signal(str, str)
 
-    def __init__(self, monitor: LanPulseMonitor, parent: QtCore.QObject | None = None) -> None:
+    def __init__(
+        self,
+        monitor: LanPulseMonitor,
+        parent: QtCore.QObject | None = None,
+        role: str = "server",
+    ) -> None:
         super().__init__(build_tray_icon(), parent)
         self.monitor = monitor
+        self.role = role
         self._pending_update: UpdateInfo | None = None
         self.menu = QtWidgets.QMenu()
         self.setContextMenu(self.menu)
@@ -105,6 +111,10 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
             self.show_dashboard_requested.emit()
 
     def refresh(self) -> None:
+        if self.role == "client":
+            self._refresh_client_menu()
+            return
+
         peers = self.monitor.list_peers()
         summary = self.monitor.get_summary()
         has_soon = summary.get("sleeping_soon", 0) > 0
@@ -140,6 +150,45 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
             for peer in peers:
                 self._add_peer_submenu(peer)
 
+        self._append_footer_menu()
+
+    def _refresh_client_menu(self) -> None:
+        me = self.monitor.get_peer(self.monitor.self_id) or {}
+        state = str(me.get("state") or "awake")
+        name = str(me.get("display_name") or self.monitor.local_info.get("name") or "this PC")
+        paired = bool(self.monitor.effective_secret())
+        has_soon = state == "sleeping_soon"
+        self.setIcon(build_tray_icon(has_sleeping_soon=has_soon, has_asleep=False))
+
+        if has_soon:
+            rem = max(0, int(round(float(me.get("countdown_until") or 0) - time.time())))
+            st_label = f"Sleeping in {rem}s"
+            self.setToolTip(f"LanPulse Client — {name}: {st_label}! Click to cancel.")
+        else:
+            st_label = STATE_LABELS.get(state, state.title())
+            pair_lbl = "Paired" if paired else "Unpaired"
+            self.setToolTip(f"LanPulse Client — {name}: {st_label} ({pair_lbl})")
+
+        self.menu.clear()
+        header_act = make_qaction(f"{name}  [{st_label}]", self.menu)
+        header_act.setEnabled(False)
+        self.menu.addAction(header_act)
+
+        if has_soon:
+            act_cancel = make_qaction(f"⚠ Cancel Sleep ({rem}s)", self.menu)
+            act_cancel.triggered.connect(
+                lambda _c=False, p=self.monitor.self_id: self.cancel_requested.emit(p)
+            )
+            self.menu.addAction(act_cancel)
+
+        self.menu.addSeparator()
+        act_open = make_qaction("Client Status", self.menu)
+        act_open.triggered.connect(self.show_dashboard_requested.emit)
+        self.menu.addAction(act_open)
+
+        self._append_footer_menu()
+
+    def _append_footer_menu(self) -> None:
         self.menu.addSeparator()
         if self._pending_update is not None:
             act_upd = make_qaction(f"Update to v{self._pending_update.latest}…", self.menu)

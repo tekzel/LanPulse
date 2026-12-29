@@ -57,6 +57,12 @@ def _run_cli_update_check() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LanPulse network monitor & Wake-on-LAN")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
+    parser.add_argument(
+        "--role",
+        choices=("server", "client"),
+        default="",
+        help="Override configured role ('server' full controller or 'client' minimal companion)",
+    )
     parser.add_argument("--minimized", action="store_true", help="Start minimized to system tray")
     parser.add_argument("--headless", action="store_true", help="Run monitor + local API without Qt GUI")
     parser.add_argument("--api-port", type=int, default=0, help="Override localhost API port")
@@ -82,12 +88,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     cfg = AppConfig.load()
+    if args.role:
+        cfg.role = args.role
+    effective_role = cfg.role if cfg.role in ("server", "client") else "server"
     api_port = args.api_port if args.api_port > 0 else (cfg.local_api_port or LOCAL_API_PORT)
 
     if not args.headless and _try_focus_existing(api_port):
         return 0
 
-    monitor = LanPulseMonitor(cfg, start_network=True)
+    monitor = LanPulseMonitor(
+        cfg,
+        start_network=True,
+        client_mode=(effective_role == "client"),
+    )
 
     if args.headless:
         api = LocalAPIServer(monitor, port=api_port)
@@ -104,7 +117,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from lanpulse.qt_compat import QtWidgets, exec_app
-    from lanpulse.ui.main_window import MainWindow
 
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
@@ -113,12 +125,24 @@ def main(argv: list[str] | None = None) -> int:
     app.setQuitOnLastWindowClosed(False)
 
     repo_dir = Path(__file__).resolve().parent
-    window = MainWindow(
-        monitor,
-        repo_dir=repo_dir,
-        enable_tray=True,
-        skip_update_check=args.no_update_check,
-    )
+    if effective_role == "client":
+        from lanpulse.ui.client_window import ClientWindow
+
+        window = ClientWindow(
+            monitor,
+            repo_dir=repo_dir,
+            enable_tray=True,
+            skip_update_check=args.no_update_check,
+        )
+    else:
+        from lanpulse.ui.main_window import MainWindow
+
+        window = MainWindow(
+            monitor,
+            repo_dir=repo_dir,
+            enable_tray=True,
+            skip_update_check=args.no_update_check,
+        )
 
     api = LocalAPIServer(
         monitor,

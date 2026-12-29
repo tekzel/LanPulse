@@ -1,11 +1,15 @@
 import QtQuick
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.extras as PlasmaExtras
 import org.kde.plasma.components as PlasmaComponents
+import org.kde.plasma.plasmoid
 
 PlasmaExtras.Representation {
     id: fullRoot
+
+    Plasmoid.backgroundHints: PlasmaCore.Types.DefaultBackground
 
     required property var plasmoidItem
     property string pendingActionPeerId: ""

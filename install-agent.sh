@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SECRET_ARG=""
+PASSWORD_ARG=""
 ENABLE_WOL=0
 TARGET_USER="${SUDO_USER:-$USER}"
 
@@ -14,6 +15,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --secret=*)
             SECRET_ARG="${1#*=}"
+            shift
+            ;;
+        --password)
+            PASSWORD_ARG="${2:-}"
+            shift 2
+            ;;
+        --password=*)
+            PASSWORD_ARG="${1#*=}"
             shift
             ;;
         --enable-wol)
@@ -44,11 +53,41 @@ mkdir -p /etc/lanpulse
 chown root:lanpulse /etc/lanpulse
 chmod 750 /etc/lanpulse
 
-if [ -n "$SECRET_ARG" ]; then
+derive_key() {
+    local pw="$1"
+    LANPULSE_PAIR_PASSWORD="$pw" PYTHONPATH="$SCRIPT_DIR" python3 -c '
+import os
+from lanpulse.config import derive_secret_from_password
+print(derive_secret_from_password(os.environ["LANPULSE_PAIR_PASSWORD"]))
+'
+}
+
+if [ -n "$PASSWORD_ARG" ]; then
+    derive_key "$PASSWORD_ARG" > /etc/lanpulse/secret.key
+elif [ -n "$SECRET_ARG" ]; then
     printf '%s\n' "$SECRET_ARG" > /etc/lanpulse/secret.key
 elif [ ! -f /etc/lanpulse/secret.key ]; then
-    python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/lanpulse/secret.key
+    if [ -t 0 ]; then
+        echo ""
+        read -rs -p "Enter a shared Pairing Password (or press Enter to generate a random key): " PW1
+        echo ""
+        if [ -n "$PW1" ]; then
+            read -rs -p "Confirm Pairing Password: " PW2
+            echo ""
+            if [ "$PW1" != "$PW2" ]; then
+                echo "Error: Passwords did not match." >&2
+                exit 1
+            fi
+            derive_key "$PW1" > /etc/lanpulse/secret.key
+            echo "Derived 256-bit cluster key from pairing password."
+        else
+            python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/lanpulse/secret.key
+        fi
+    else
+        python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /etc/lanpulse/secret.key
+    fi
 fi
+
 chown root:lanpulse /etc/lanpulse/secret.key
 chmod 640 /etc/lanpulse/secret.key
 
@@ -69,15 +108,14 @@ if [ "$ENABLE_WOL" -eq 1 ] && command -v nmcli >/dev/null 2>&1; then
     done < <(nmcli -t -f NAME,TYPE connection show)
 fi
 
-SECRET_VAL="$(cat /etc/lanpulse/secret.key)"
 echo ""
 echo "LanPulse agent installed and running!"
 echo "  Service:     lanpulse-agent.service"
 echo "  Secret file: /etc/lanpulse/secret.key (group: lanpulse, mode: 0640)"
-echo "  Cluster Key: $SECRET_VAL"
 echo ""
-echo "To pair another PC with this cluster key, run:"
-echo "  ./install.sh --client --secret \"$SECRET_VAL\""
+echo "To pair another PC using the same pairing password, run:"
+echo "  ./install.sh --client --password \"<YOUR_PAIRING_PASSWORD>\""
+echo "  (Or enter the same password in Settings -> Pairing & Security.)"
 echo ""
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi "Status: active"; then

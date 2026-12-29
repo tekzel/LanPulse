@@ -165,6 +165,7 @@ class LanPulseMonitor:
         config: AppConfig,
         store: Optional[PeerStore] = None,
         start_network: bool = True,
+        client_mode: Optional[bool] = None,
         ping_fn: Callable[[str], bool] = ping_host,
         wol_fn: Callable[..., int] = send_wol,
         power_fn: Callable[..., dict[str, Any]] = send_power_command,
@@ -173,6 +174,7 @@ class LanPulseMonitor:
         arp_fn: Callable[[], list[dict[str, str]]] = read_arp_neighbors,
     ) -> None:
         self.config = config
+        self.client_mode = (config.role == "client") if client_mode is None else bool(client_mode)
         self.store = store if store is not None else PeerStore()
         self._ping_fn = ping_fn
         self._wol_fn = wol_fn
@@ -232,6 +234,8 @@ class LanPulseMonitor:
             try:
                 peer = PeerRecord.from_persisted_dict(raw)
                 peer.is_self = peer.id == self.self_id
+                if self.client_mode and not peer.is_self:
+                    continue
                 self._peers[peer.id] = peer
             except (ValueError, TypeError):
                 continue
@@ -338,6 +342,8 @@ class LanPulseMonitor:
             return False
         peer_id = str(msg.get("id") or "").strip()
         if not peer_id:
+            return False
+        if self.client_mode and peer_id != self.self_id:
             return False
 
         now = self._clock()
@@ -561,6 +567,10 @@ class LanPulseMonitor:
 
     def list_peers(self, include_self: Optional[bool] = None) -> list[dict[str, Any]]:
         now = self._clock()
+        if self.client_mode:
+            with self._lock:
+                me = self._peers.get(self.self_id)
+                return [me.to_dict(now=now)] if me is not None else []
         show_self = self.config.show_self_in_list if include_self is None else include_self
         state_order = {
             "sleeping_soon": 0,
@@ -716,7 +726,7 @@ class LanPulseMonitor:
         return resp
 
     def trigger_discovery(self, sweep_subnet: bool = False) -> dict[str, Any]:
-        """Broadcast DISCOVER to agents and import reachable ARP neighbors."""
+        """Broadcast DISCOVER to agents and (in server mode) import reachable ARP neighbors."""
         addrs = self._broadcast_addrs_fn()
         probe = {
             "v": PROTOCOL_VERSION,
@@ -725,6 +735,9 @@ class LanPulseMonitor:
             "ts": int(self._clock()),
         }
         broadcast_udp_json(probe, self.config.udp_port, addrs, repeats=2, delay_sec=0.05)
+
+        if self.client_mode:
+            return {"ok": True, "imported_arp": 0, "broadcast_addrs": addrs}
 
         if sweep_subnet:
             hosts: list[str] = []

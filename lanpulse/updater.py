@@ -184,10 +184,10 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
     desktop_file = data_dir / "applications" / f"{APP_ID}.desktop"
     install_desktop = root / "install-desktop.sh"
     if desktop_file.is_file() and install_desktop.is_file():
-        emit(f"$ bash {install_desktop}")
+        emit(f"$ bash {install_desktop} --no-start")
         try:
             proc = subprocess.run(
-                ["bash", str(install_desktop)],
+                ["bash", str(install_desktop), "--no-start"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

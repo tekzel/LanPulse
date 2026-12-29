@@ -16,26 +16,28 @@ Zero external `pip` dependencies — built strictly with Python 3 stdlib, `PySid
 - **Desktop Notifications:** Alerts on wake, sleep, shutdown, unexpected offline, and urgent remote sleep countdown warnings.
 - **Quick Launch:** One-click **SSH terminal**, **Shared Folder** (`sftp://` / `smb://`), **RDP**, and **VNC**.
 - **Deployment Roles:**
-  - `--server` (**Altair**): installs `lanpulse-agent` + Qt System Tray App + **KDE Plasma 6 Panel Widget**
-  - `--client` (**Ruby** & other PCs): installs `lanpulse-agent` + Qt System Tray App only (no widget)
+  - `--server` (**Altair**): installs `lanpulse-agent` + full Qt System Tray/Dashboard + **KDE Plasma 6 Desktop Widget** (no duplicate system tray widget)
+  - `--client` (**Ruby** & other PCs): installs `lanpulse-agent` + minimal **Client Companion** tray app (shows only this PC's status, pairing, WoL, and urgent **Cancel Sleep** alert)
+- **Password-Seeded Pairing:** Enter the same pairing password on every PC (in **Settings → Pairing & Security** or during install with `--password`) to deterministically derive an identical 256-bit cluster key via PBKDF2-HMAC-SHA256 — no copying or pasting long keys. Only the derived key is stored on disk; the plaintext password is never saved.
 
 ## Quick Install
 
-### 1. On the Server PC (Altair — Tray + Plasma 6 Widget + Agent)
+### 1. On the Server PC (Altair — Full Tray/Dashboard + Plasma 6 Desktop Widget + Agent)
 
 ```bash
-./install.sh --server --autostart --enable-wol
+./install.sh --server --autostart --enable-wol --password "<YOUR_PAIRING_PASSWORD>"
 ```
 
-This prints your generated **Cluster Key**. Right-click your Plasma 6 panel → **Add Widgets…** → search **LanPulse**.
+*(Omit `--password` to be prompted interactively.)*  
+To add the desktop widget on Altair: **Right-click your desktop → Add Widgets… → search `LanPulse`**.
 
-### 2. On Each Client PC (Ruby, etc. — Tray + Agent Only)
+### 2. On Each Client PC (Ruby, etc. — Client Companion Tray + Agent Only)
 
 ```bash
-./install.sh --client --autostart --enable-wol --secret "<CLUSTER_KEY_FROM_ALTAIR>"
+./install.sh --client --autostart --enable-wol --password "<YOUR_PAIRING_PASSWORD>"
 ```
 
-Log out/in once so your user picks up membership in the `lanpulse` group (allowing it to read `/etc/lanpulse/secret.key`), or paste the key in **Settings → Pairing & Security**.
+You can also pair or change the password anytime in **Settings → Pairing & Security** (click **Derive & Apply to Local Agent…**).
 
 ## Ports Used
 

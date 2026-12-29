@@ -201,6 +201,33 @@ class TestMonitorStateMachine(unittest.TestCase):
         self.assertEqual(p["display_name"], "Main PC")
         self.assertTrue(p["pinned"])
 
+    def test_client_mode_tracks_only_self(self) -> None:
+        client_cfg = AppConfig(role="client", cluster_secret=self.secret, sleep_delay_sec=15)
+        cmon = LanPulseMonitor(
+            client_cfg,
+            store=PeerStore(Path(self.tmpdir.name) / "client_peers.json"),
+            start_network=False,
+            clock_fn=self.clock,
+            arp_fn=lambda: [{"ip": "10.0.0.42", "mac": "b4:2e:99:33:aa:f6", "state": "REACHABLE"}],
+        )
+        # Other peer heartbeats and ARP imports are ignored in client mode
+        self.assertFalse(cmon.handle_packet(self._hb(pid="other-pc")))
+        disc = cmon.trigger_discovery(sweep_subnet=False)
+        self.assertEqual(disc["imported_arp"], 0)
+        self.assertEqual([p["id"] for p in cmon.list_peers()], [cmon.self_id])
+
+        # Own agent sleeping_soon countdown still updates properly
+        own_msg = self._hb(
+            pid=cmon.self_id,
+            state="sleeping_soon",
+            msg_type="STATE_CHANGE",
+            extra={"countdown_until": self.clock.now + 15.0, "requester": "Altair"},
+        )
+        self.assertTrue(cmon.handle_packet(own_msg))
+        me = cmon.get_peer(cmon.self_id)
+        self.assertEqual(me["state"], "sleeping_soon")
+        self.assertEqual(me["requester"], "Altair")
+
 
 if __name__ == "__main__":
     unittest.main()

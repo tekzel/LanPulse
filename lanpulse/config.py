@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import secrets
@@ -40,9 +42,28 @@ def peers_path() -> Path:
     return data_dir() / "peers.json"
 
 
+KEY_DERIVATION_SALT = b"LanPulse-Cluster-Key-v1"
+KEY_DERIVATION_ITERATIONS = 200_000
+
+
 def generate_secret() -> str:
     """Generate a cryptographically random 32-byte URL-safe cluster secret."""
     return secrets.token_urlsafe(32)
+
+
+def derive_secret_from_password(password: str) -> str:
+    """Deterministically derive a 256-bit URL-safe cluster key from a pairing password."""
+    cleaned = password.strip() if password is not None else ""
+    if not cleaned:
+        raise ValueError("Pairing password cannot be empty")
+    dk = hashlib.pbkdf2_hmac(
+        "sha256",
+        cleaned.encode("utf-8"),
+        KEY_DERIVATION_SALT,
+        KEY_DERIVATION_ITERATIONS,
+        dklen=32,
+    )
+    return base64.urlsafe_b64encode(dk).decode("ascii").rstrip("=")
 
 
 def read_secret_file(path: str = DEFAULT_SECRET_FILE) -> str:
@@ -73,6 +94,7 @@ def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
 
 @dataclass
 class AppConfig:
+    role: str = "server"  # "server" | "client"
     cluster_secret: str = ""
     sleep_delay_sec: int = DEFAULT_SLEEP_DELAY_SEC
     confirm_reboot: bool = True
@@ -99,6 +121,8 @@ class AppConfig:
     secret_file: str = DEFAULT_SECRET_FILE
 
     def clamp(self) -> None:
+        if self.role not in ("server", "client"):
+            self.role = "server"
         self.sleep_delay_sec = max(
             MIN_SLEEP_DELAY_SEC, min(MAX_SLEEP_DELAY_SEC, int(self.sleep_delay_sec))
         )

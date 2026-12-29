@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODE=""
 SECRET=""
+PASSWORD=""
 ENABLE_WOL=0
 AUTOSTART=0
 
@@ -12,17 +13,18 @@ usage() {
 Usage: $0 [ROLE] [OPTIONS]
 
 Roles:
-  --server         Server setup (Altair): agent + desktop tray app + Plasma 6 panel widget
-  --client         Client setup (Ruby/other PCs): agent + desktop tray app (no widget)
-  --agent-only     Install only the headless systemd agent
-  --desktop-only   Install only the Qt system tray app & launcher
-  --plasmoid-only  Install only the KDE Plasma 6 panel widget
+  --server          Server setup (Altair): agent + full tray/dashboard + Plasma 6 desktop widget
+  --client          Client setup (Ruby/other PCs): agent + minimal Client Companion tray app
+  --agent-only      Install only the headless systemd agent
+  --desktop-only    Install only the Qt system tray app & launcher
+  --plasmoid-only   Install only the KDE Plasma 6 desktop widget
 
 Options:
-  --secret <KEY>   Pre-shared cluster secret key for pairing PCs
-  --enable-wol     Enable NetworkManager Wake-on-LAN (magic) on wired Ethernet profiles
-  --autostart      Enable autostart on login (--minimized)
-  -h, --help       Show this help
+  --password <PW>   Seed password to deterministically derive the shared cluster key
+  --secret <KEY>    Raw pre-shared cluster secret key (alternative to --password)
+  --enable-wol      Enable NetworkManager Wake-on-LAN (magic) on wired Ethernet profiles
+  --autostart       Enable autostart on login (--minimized)
+  -h, --help        Show this help
 EOF
 }
 
@@ -30,6 +32,14 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --server|--client|--agent-only|--desktop-only|--plasmoid-only)
             MODE="$1"
+            shift
+            ;;
+        --password)
+            PASSWORD="${2:-}"
+            shift 2
+            ;;
+        --password=*)
+            PASSWORD="${1#*=}"
             shift
             ;;
         --secret)
@@ -69,6 +79,7 @@ DESKTOP_ARGS=()
 [ "$AUTOSTART" -eq 1 ] && DESKTOP_ARGS+=(--autostart)
 
 AGENT_ARGS=()
+[ -n "$PASSWORD" ] && AGENT_ARGS+=(--password "$PASSWORD")
 [ -n "$SECRET" ] && AGENT_ARGS+=(--secret "$SECRET")
 [ "$ENABLE_WOL" -eq 1 ] && AGENT_ARGS+=(--enable-wol)
 
@@ -82,13 +93,13 @@ run_agent() {
 
 case "$MODE" in
     --server)
-        bash "$SCRIPT_DIR/install-desktop.sh" "${DESKTOP_ARGS[@]}"
-        bash "$SCRIPT_DIR/install-plasmoid.sh"
         run_agent
+        bash "$SCRIPT_DIR/install-plasmoid.sh"
+        bash "$SCRIPT_DIR/install-desktop.sh" --role server "${DESKTOP_ARGS[@]}"
         ;;
     --client)
-        bash "$SCRIPT_DIR/install-desktop.sh" "${DESKTOP_ARGS[@]}"
         run_agent
+        bash "$SCRIPT_DIR/install-desktop.sh" --role client "${DESKTOP_ARGS[@]}"
         ;;
     --agent-only)
         run_agent

@@ -186,6 +186,38 @@ class TestAgentAndLocalAPI(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(wake_resp["ok"])
 
+    def test_logind_loop_attaches_glib_mainloop(self) -> None:
+        try:
+            import dbus  # noqa: F401
+            from dbus.mainloop.glib import DBusGMainLoop  # noqa: F401
+            from gi.repository import GLib  # noqa: F401
+        except ImportError:
+            self.skipTest("dbus/GLib bindings not installed")
+
+        errors: list[Exception] = []
+        agent = LanPulseAgent(
+            secret_override=self.secret,
+            udp_port=0,
+            tcp_port=0,
+            bind_ip="127.0.0.1",
+            use_logind=True,
+            dry_run_power=False,
+        )
+
+        def runner() -> None:
+            try:
+                agent._run_logind_loop()
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+        time.sleep(0.4)
+        agent.stop()
+        t.join(timeout=2.0)
+
+        self.assertEqual(errors, [], f"logind loop raised: {errors}")
+
 
 if __name__ == "__main__":
     unittest.main()

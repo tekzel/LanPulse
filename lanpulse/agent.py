@@ -48,6 +48,13 @@ class LogindBackend:
     def _connect(self) -> None:
         import dbus  # type: ignore
 
+        try:
+            from dbus.mainloop.glib import DBusGMainLoop  # type: ignore
+
+            DBusGMainLoop(set_as_default=True)
+        except ImportError:
+            pass
+
         self._bus = dbus.SystemBus()
         proxy = self._bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1")
         self._mgr = dbus.Interface(proxy, "org.freedesktop.login1.Manager")
@@ -503,8 +510,8 @@ class LanPulseAgent:
             log.warning("dbus/GLib unavailable (%s); logind hooks disabled", exc)
             return
 
-        DBusGMainLoop(set_as_default=True)
-        bus = dbus.SystemBus()
+        mainloop = DBusGMainLoop(set_as_default=True)
+        bus = dbus.SystemBus(private=True, mainloop=mainloop)
         proxy = bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1")
         mgr = dbus.Interface(proxy, "org.freedesktop.login1.Manager")
         self._acquire_inhibitor(mgr)
@@ -559,6 +566,10 @@ class LanPulseAgent:
             self._glib_loop.run()
         finally:
             self._release_inhibitor()
+            try:
+                bus.close()
+            except Exception:
+                pass
 
     def start_background(self) -> None:
         self._stop_event.clear()

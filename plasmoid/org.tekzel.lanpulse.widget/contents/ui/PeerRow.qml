@@ -1,0 +1,154 @@
+import QtQuick
+import QtQuick.Layouts
+import org.kde.kirigami as Kirigami
+import org.kde.plasma.components as PlasmaComponents
+
+Rectangle {
+    id: rowRoot
+
+    required property var peer
+    property int sleepDelaySec: 15
+
+    signal wakeClicked()
+    signal sleepClicked()
+    signal cancelClicked()
+    signal launchClicked(string action)
+    signal confirmPowerRequested(string action)
+
+    readonly property string stateKey: String(peer.state || "offline")
+    readonly property bool isWakeable: stateKey === "asleep" || stateKey === "hibernating" || stateKey === "off" || stateKey === "offline"
+    readonly property bool canControl: Boolean(peer.managed && peer.paired)
+    readonly property int countdownRem: Number(peer.countdown_remaining || 0)
+
+    function stateColor() {
+        switch (stateKey) {
+            case "awake": return "#22c55e";
+            case "sleeping_soon": return "#f59e0b";
+            case "asleep": return "#818cf8";
+            case "hibernating": return "#6366f1";
+            case "waking": return "#06b6d4";
+            case "rebooting": return "#f59e0b";
+            case "off": return "#ef4444";
+            default: return "#64748b";
+        }
+    }
+
+    function statusText() {
+        if (stateKey === "sleeping_soon") {
+            return "Sleeping in " + countdownRem + "s";
+        }
+        return String(peer.state_label || stateKey);
+    }
+
+    radius: 8
+    color: Kirigami.Theme.backgroundColor
+    border.width: 1
+    border.color: stateKey === "sleeping_soon" ? "#f59e0b88" : Qt.rgba(1, 1, 1, 0.12)
+    implicitHeight: content.implicitHeight + Kirigami.Units.smallSpacing * 2
+
+    ColumnLayout {
+        id: content
+        anchors.fill: parent
+        anchors.margins: Kirigami.Units.smallSpacing
+        spacing: 4
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 6
+
+            Rectangle {
+                width: 9
+                height: 9
+                radius: 5
+                color: rowRoot.stateColor()
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 0
+
+                PlasmaComponents.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    font.bold: true
+                    text: String(peer.display_name || peer.name || peer.id)
+                }
+
+                PlasmaComponents.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideRight
+                    opacity: 0.7
+                    font.pointSize: Kirigami.Theme.smallFont.pointSize
+                    text: (peer.ip ? peer.ip : "no IP") + " · " + rowRoot.statusText()
+                }
+            }
+
+            // Primary contextual button
+            PlasmaComponents.Button {
+                visible: rowRoot.stateKey === "sleeping_soon"
+                text: "Cancel"
+                enabled: rowRoot.canControl
+                onClicked: rowRoot.cancelClicked()
+            }
+
+            PlasmaComponents.Button {
+                visible: rowRoot.isWakeable
+                text: "Wake"
+                icon.name: "system-reboot"
+                enabled: Boolean(peer.mac)
+                onClicked: rowRoot.wakeClicked()
+            }
+
+            PlasmaComponents.Button {
+                visible: rowRoot.stateKey === "awake"
+                text: "Sleep"
+                icon.name: "system-suspend"
+                enabled: rowRoot.canControl
+                onClicked: rowRoot.sleepClicked()
+            }
+        }
+
+        // Secondary compact action bar for awake remote hosts
+        RowLayout {
+            Layout.fillWidth: true
+            visible: (rowRoot.stateKey === "awake" || rowRoot.stateKey === "sleeping_soon") && !peer.is_self
+            spacing: 4
+
+            PlasmaComponents.ToolButton {
+                text: "SSH"
+                icon.name: "utilities-terminal"
+                onClicked: rowRoot.launchClicked("ssh")
+            }
+
+            PlasmaComponents.ToolButton {
+                text: "Files"
+                icon.name: "folder-remote"
+                onClicked: rowRoot.launchClicked("files")
+            }
+
+            PlasmaComponents.ToolButton {
+                text: "RDP"
+                icon.name: "preferences-desktop-remote-desktop"
+                onClicked: rowRoot.launchClicked("rdp")
+            }
+
+            Item { Layout.fillWidth: true }
+
+            PlasmaComponents.ToolButton {
+                visible: rowRoot.canControl && rowRoot.stateKey === "awake"
+                icon.name: "system-reboot"
+                PlasmaComponents.ToolTip.text: "Reboot…"
+                PlasmaComponents.ToolTip.visible: hovered
+                onClicked: rowRoot.confirmPowerRequested("reboot")
+            }
+
+            PlasmaComponents.ToolButton {
+                visible: rowRoot.canControl && rowRoot.stateKey === "awake"
+                icon.name: "system-shutdown"
+                PlasmaComponents.ToolTip.text: "Shutdown…"
+                PlasmaComponents.ToolTip.visible: hovered
+                onClicked: rowRoot.confirmPowerRequested("poweroff")
+            }
+        }
+    }
+}

@@ -1,0 +1,234 @@
+"""System tray icon, dynamic peer context menu, and desktop notifications."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import time
+from typing import Any
+
+from lanpulse import STATE_LABELS, WAKEABLE_STATES
+from lanpulse.monitor import LanPulseMonitor, PeerRecord
+from lanpulse.qt_compat import QtCore, QtGui, QtWidgets, Signal, make_qaction
+
+
+def build_tray_icon(has_sleeping_soon: bool = False, has_asleep: bool = False) -> QtGui.QIcon:
+    """Render a crisp vector-like tray icon with optional state badge dot."""
+    size = 64
+    pix = QtGui.QPixmap(size, size)
+    pix.fill(QtCore.Qt.GlobalColor.transparent if hasattr(QtCore.Qt, "GlobalColor") else QtCore.Qt.transparent)
+
+    painter = QtGui.QPainter(pix)
+    painter.setRenderHint(
+        QtGui.QPainter.RenderHint.Antialiasing
+        if hasattr(QtGui.QPainter, "RenderHint")
+        else QtGui.QPainter.Antialiasing
+    )
+
+    # Rounded dark slate badge background
+    bg_color = QtGui.QColor("#0f172a")
+    painter.setBrush(bg_color)
+    painter.setPen(QtGui.QPen(QtGui.QColor("#38bdf8"), 4))
+    painter.drawRoundedRect(6, 6, 52, 52, 14, 14)
+
+    # Pulse line
+    pulse_pen = QtGui.QPen(QtGui.QColor("#38bdf8"), 4.5)
+    cap = QtCore.Qt.PenCapStyle.RoundCap if hasattr(QtCore.Qt, "PenCapStyle") else QtCore.Qt.RoundCap
+    join = QtCore.Qt.PenJoinStyle.RoundJoin if hasattr(QtCore.Qt, "PenJoinStyle") else QtCore.Qt.RoundJoin
+    pulse_pen.setCapStyle(cap)
+    pulse_pen.setJoinStyle(join)
+    painter.setPen(pulse_pen)
+
+    path = QtGui.QPainterPath()
+    path.moveTo(12, 34)
+    path.lineTo(22, 34)
+    path.lineTo(28, 18)
+    path.lineTo(36, 46)
+    path.lineTo(42, 34)
+    path.lineTo(52, 34)
+    painter.drawPath(path)
+
+    # Optional status dot
+    if has_sleeping_soon:
+        painter.setBrush(QtGui.QColor("#f59e0b"))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#0f172a"), 3))
+        painter.drawEllipse(42, 4, 18, 18)
+    elif has_asleep:
+        painter.setBrush(QtGui.QColor("#818cf8"))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#0f172a"), 3))
+        painter.drawEllipse(44, 6, 15, 15)
+
+    painter.end()
+    return QtGui.QIcon(pix)
+
+
+class LanPulseTray(QtWidgets.QSystemTrayIcon):
+    """System tray controller providing live peer menu and notifications."""
+
+    show_dashboard_requested = Signal()
+    open_settings_requested = Signal()
+    scan_requested = Signal()
+    quit_requested = Signal()
+    wake_requested = Signal(str)
+    sleep_requested = Signal(str)
+    cancel_requested = Signal(str)
+    launch_requested = Signal(str, str)
+
+    def __init__(self, monitor: LanPulseMonitor, parent: QtCore.QObject | None = None) -> None:
+        super().__init__(build_tray_icon(), parent)
+        self.monitor = monitor
+        self.menu = QtWidgets.QMenu()
+        self.setContextMenu(self.menu)
+        self.activated.connect(self._on_activated)
+        self.refresh()
+
+    def _on_activated(self, reason: Any) -> None:
+        trigger = (
+            QtWidgets.QSystemTrayIcon.ActivationReason.Trigger
+            if hasattr(QtWidgets.QSystemTrayIcon, "ActivationReason")
+            else QtWidgets.QSystemTrayIcon.Trigger
+        )
+        double_click = (
+            QtWidgets.QSystemTrayIcon.ActivationReason.DoubleClick
+            if hasattr(QtWidgets.QSystemTrayIcon, "ActivationReason")
+            else QtWidgets.QSystemTrayIcon.DoubleClick
+        )
+        if reason in (trigger, double_click):
+            self.show_dashboard_requested.emit()
+
+    def refresh(self) -> None:
+        peers = self.monitor.list_peers()
+        summary = self.monitor.get_summary()
+        has_soon = summary.get("sleeping_soon", 0) > 0
+        has_asleep = (summary.get("asleep", 0) + summary.get("hibernating", 0)) > 0
+        self.setIcon(build_tray_icon(has_sleeping_soon=has_soon, has_asleep=has_asleep))
+
+        tip_lines = [
+            f"LanPulse — {summary['awake']} awake · {summary['asleep']} asleep · {summary['off']} off"
+        ]
+        if has_soon:
+            tip_lines.append("⚠ Sleep countdown active!")
+        for p in peers[:6]:
+            st = STATE_LABELS.get(str(p["state"]), str(p["state"]))
+            tip_lines.append(f"• {p['display_name']}: {st}")
+        self.setToolTip("\n".join(tip_lines))
+
+        self.menu.clear()
+        act_open = make_qaction("Open LanPulse Dashboard", self.menu)
+        act_open.triggered.connect(self.show_dashboard_requested.emit)
+        self.menu.addAction(act_open)
+
+        act_scan = make_qaction("Scan Network", self.menu)
+        act_scan.triggered.connect(self.scan_requested.emit)
+        self.menu.addAction(act_scan)
+
+        self.menu.addSeparator()
+
+        if not peers:
+            empty_act = make_qaction("(No devices discovered yet)", self.menu)
+            empty_act.setEnabled(False)
+            self.menu.addAction(empty_act)
+        else:
+            for peer in peers:
+                self._add_peer_submenu(peer)
+
+        self.menu.addSeparator()
+        act_settings = make_qaction("Settings…", self.menu)
+        act_settings.triggered.connect(self.open_settings_requested.emit)
+        self.menu.addAction(act_settings)
+
+        act_quit = make_qaction("Quit LanPulse", self.menu)
+        act_quit.triggered.connect(self.quit_requested.emit)
+        self.menu.addAction(act_quit)
+
+    def _add_peer_submenu(self, peer: dict[str, Any]) -> None:
+        pid = str(peer["id"])
+        name = str(peer["display_name"])
+        state = str(peer["state"])
+        st_label = STATE_LABELS.get(state, state.title())
+        if state == "sleeping_soon":
+            rem = max(0, int(round(float(peer.get("countdown_until") or 0) - time.time())))
+            st_label = f"Sleeping in {rem}s"
+        sub = self.menu.addMenu(f"{name}  [{st_label}]")
+
+        can_control = bool(peer.get("managed") and peer.get("paired"))
+        if state == "sleeping_soon":
+            act_cancel = make_qaction("Cancel Sleep", sub)
+            act_cancel.setEnabled(can_control)
+            act_cancel.triggered.connect(lambda _c=False, p=pid: self.cancel_requested.emit(p))
+            sub.addAction(act_cancel)
+        elif state in WAKEABLE_STATES:
+            act_wake = make_qaction("Wake (WoL)", sub)
+            act_wake.setEnabled(bool(peer.get("mac")))
+            act_wake.triggered.connect(lambda _c=False, p=pid: self.wake_requested.emit(p))
+            sub.addAction(act_wake)
+        elif state == "awake":
+            delay = self.monitor.config.sleep_delay_sec
+            lbl = f"Sleep ({delay}s delay)" if delay > 0 else "Sleep Now"
+            act_sleep = make_qaction(lbl, sub)
+            act_sleep.setEnabled(can_control)
+            act_sleep.triggered.connect(lambda _c=False, p=pid: self.sleep_requested.emit(p))
+            sub.addAction(act_sleep)
+
+        if state == "awake" and peer.get("ip") and not peer.get("is_self"):
+            sub.addSeparator()
+            act_ssh = make_qaction("SSH Terminal", sub)
+            act_ssh.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "ssh"))
+            sub.addAction(act_ssh)
+            act_files = make_qaction("Open Shared Folder", sub)
+            act_files.triggered.connect(lambda _c=False, p=pid: self.launch_requested.emit(p, "files"))
+            sub.addAction(act_files)
+
+    def notify_transition(self, peer: PeerRecord, old_state: str, new_state: str) -> None:
+        cfg = self.monitor.config
+        if not cfg.notify_enabled or peer.muted:
+            return
+        if new_state == "sleeping_soon":
+            if not cfg.notify_on_sleep_warning:
+                return
+            rem = max(0, int(round(peer.countdown_until - time.time())))
+            if peer.is_self:
+                self._send_notification(
+                    "LanPulse — Sleep Countdown",
+                    f"Remote sleep requested. Sleeping in {rem}s. Click to open and cancel.",
+                    urgent=True,
+                )
+            else:
+                self._send_notification(
+                    "LanPulse",
+                    f"{peer.display_name} will sleep in {rem}s.",
+                )
+            return
+        if peer.is_self:
+            return
+        if new_state == "awake" and cfg.notify_on_awake and old_state != "sleeping_soon":
+            self._send_notification("LanPulse", f"{peer.display_name} is now Awake.")
+        elif new_state in ("asleep", "hibernating") and cfg.notify_on_asleep:
+            label = "hibernating" if new_state == "hibernating" else "asleep"
+            self._send_notification("LanPulse", f"{peer.display_name} went {label}.")
+        elif new_state == "off" and cfg.notify_on_off:
+            self._send_notification("LanPulse", f"{peer.display_name} shut down.")
+        elif new_state == "offline" and cfg.notify_on_offline:
+            self._send_notification("LanPulse", f"{peer.display_name} went offline unexpectedly.")
+
+    def _send_notification(self, title: str, body: str, urgent: bool = False) -> None:
+        # Prefer notify-send when available for crisp KDE Plasma 6 notifications
+        if shutil.which("notify-send"):
+            urgency = "critical" if urgent else "normal"
+            try:
+                subprocess.Popen(
+                    ["notify-send", "-a", "LanPulse", "-i", "org.tekzel.lanpulse", "-u", urgency, title, body],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except OSError:
+                pass
+        icon_type = (
+            (QtWidgets.QSystemTrayIcon.MessageIcon.Warning if urgent else QtWidgets.QSystemTrayIcon.MessageIcon.Information)
+            if hasattr(QtWidgets.QSystemTrayIcon, "MessageIcon")
+            else (QtWidgets.QSystemTrayIcon.Warning if urgent else QtWidgets.QSystemTrayIcon.Information)
+        )
+        if self.isSystemTrayAvailable():
+            self.showMessage(title, body, icon_type, 8000 if urgent else 4500)

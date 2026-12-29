@@ -1,0 +1,416 @@
+"""Main Qt Dashboard window for LanPulse."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+from lanpulse import APP_NAME, VERSION
+from lanpulse.launchers import launch_action
+from lanpulse.monitor import LanPulseMonitor, PeerRecord
+from lanpulse.qt_compat import QtCore, QtWidgets, Signal, Slot, exec_dialog
+from lanpulse.ui.peer_card import PeerCard
+from lanpulse.ui.settings_dialog import PeerEditDialog, SettingsDialog
+from lanpulse.ui.tray import LanPulseTray, build_tray_icon
+
+
+class MonitorBridge(QtCore.QObject):
+    """Marshals background monitor/API callbacks onto the Qt GUI thread."""
+
+    peers_changed = Signal()
+    state_transition = Signal(object, str, str)
+    show_ui_requested = Signal()
+    status_message = Signal(str)
+    scan_done = Signal(str)
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    """LanPulse dashboard window with summary filters, peer cards, and tray integration."""
+
+    def __init__(
+        self,
+        monitor: LanPulseMonitor,
+        repo_dir: Path | None = None,
+        enable_tray: bool = True,
+    ) -> None:
+        super().__init__()
+        self.monitor = monitor
+        self.repo_dir = repo_dir or Path(__file__).resolve().parent.parent
+        self._quitting = False
+        self._filter = "all"
+        self._cards: dict[str, PeerCard] = {}
+
+        self.setWindowTitle(f"{APP_NAME} — Network Monitor & WoL")
+        self.setWindowIcon(build_tray_icon())
+        self.resize(760, 540)
+
+        self.bridge = MonitorBridge(self)
+        self.bridge.peers_changed.connect(self.refresh_peers)
+        self.bridge.state_transition.connect(self._on_state_transition)
+        self.bridge.show_ui_requested.connect(self.raise_dashboard)
+        self.bridge.status_message.connect(lambda msg: self.status_bar.showMessage(msg))
+        self.bridge.scan_done.connect(self._on_scan_done)
+
+        self.monitor.add_peers_changed_listener(lambda: self.bridge.peers_changed.emit())
+        self.monitor.add_state_transition_listener(
+            lambda peer, old_s, new_s: self.bridge.state_transition.emit(peer, old_s, new_s)
+        )
+
+        self._build_ui()
+
+        self.tray: LanPulseTray | None = None
+        if enable_tray and QtWidgets.QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = LanPulseTray(self.monitor, self)
+            self.tray.show_dashboard_requested.connect(self.raise_dashboard)
+            self.tray.open_settings_requested.connect(self.open_settings)
+            self.tray.scan_requested.connect(self.scan_network)
+            self.tray.quit_requested.connect(self.quit_app)
+            self.tray.wake_requested.connect(self._on_wake)
+            self.tray.sleep_requested.connect(self._on_sleep)
+            self.tray.cancel_requested.connect(self._on_cancel_sleep)
+            self.tray.launch_requested.connect(self._on_launch)
+            self.tray.show()
+
+        # 1-second timer to keep sleeping_soon countdown labels ticking smoothly
+        self._countdown_timer = QtCore.QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._tick_countdowns)
+        self._countdown_timer.start()
+
+        self.refresh_peers()
+
+    def _build_ui(self) -> None:
+        self.setStyleSheet(
+            "QMainWindow, QWidget#Root { background-color: #0f172a; color: #f8fafc; }"
+            "QScrollArea { background-color: transparent; border: none; }"
+            "QWidget#CardContainer { background-color: transparent; }"
+            "QPushButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155;"
+            "border-radius: 6px; padding: 5px 10px; }"
+            "QPushButton:hover { background-color: #334155; }"
+            "QToolButton { background-color: #1e293b; color: #e2e8f0; border: 1px solid #334155;"
+            "border-radius: 6px; padding: 5px 8px; }"
+            "QToolButton:hover { background-color: #334155; }"
+            "QStatusBar { background-color: #0b1120; color: #94a3b8; border-top: 1px solid #1e293b; }"
+        )
+
+        central = QtWidgets.QWidget()
+        central.setObjectName("Root")
+        self.setCentralWidget(central)
+        layout = QtWidgets.QVBoxLayout(central)
+        layout.setContentsMargins(16, 14, 16, 10)
+        layout.setSpacing(12)
+
+        # Header row
+        header = QtWidgets.QHBoxLayout()
+        title_col = QtWidgets.QVBoxLayout()
+        title_col.setSpacing(1)
+        title = QtWidgets.QLabel(f"{APP_NAME}")
+        tf = title.font()
+        tf.setPointSize(15)
+        tf.setBold(True)
+        title.setFont(tf)
+        subtitle = QtWidgets.QLabel("Peer-to-peer LAN state monitor, Wake-on-LAN & remote power")
+        subtitle.setStyleSheet("color: #94a3b8; font-size: 9pt;")
+        title_col.addWidget(title)
+        title_col.addWidget(subtitle)
+        header.addLayout(title_col, 1)
+
+        self.scan_btn = QtWidgets.QPushButton("Scan LAN")
+        self.scan_btn.clicked.connect(self.scan_network)
+        header.addWidget(self.scan_btn)
+
+        add_btn = QtWidgets.QPushButton("+ Add Device")
+        add_btn.clicked.connect(self.add_device)
+        header.addWidget(add_btn)
+
+        settings_btn = QtWidgets.QPushButton("Settings")
+        settings_btn.clicked.connect(self.open_settings)
+        header.addWidget(settings_btn)
+        layout.addLayout(header)
+
+        # Filter pills row
+        filter_row = QtWidgets.QHBoxLayout()
+        filter_row.setSpacing(6)
+        self._filter_btns: dict[str, QtWidgets.QPushButton] = {}
+        for key, label in (
+            ("all", "All"),
+            ("awake", "Awake"),
+            ("asleep", "Asleep"),
+            ("off", "Off"),
+            ("offline", "Offline"),
+        ):
+            btn = QtWidgets.QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(key == "all")
+            btn.clicked.connect(lambda _c=False, k=key: self._set_filter(k))
+            self._filter_btns[key] = btn
+            filter_row.addWidget(btn)
+        filter_row.addStretch(1)
+        self.secret_badge = QtWidgets.QLabel()
+        self.secret_badge.setStyleSheet("font-size: 8.5pt;")
+        filter_row.addWidget(self.secret_badge)
+        layout.addLayout(filter_row)
+
+        # Scroll area for peer cards
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.card_container = QtWidgets.QWidget()
+        self.card_container.setObjectName("CardContainer")
+        self.cards_layout = QtWidgets.QVBoxLayout(self.card_container)
+        self.cards_layout.setContentsMargins(0, 0, 4, 0)
+        self.cards_layout.setSpacing(10)
+        self.cards_layout.addStretch(1)
+        scroll.setWidget(self.card_container)
+        layout.addWidget(scroll, 1)
+
+        self.status_bar = self.statusBar()
+        self.status_bar.showMessage(f"{APP_NAME} v{VERSION} ready")
+
+    def _set_filter(self, key: str) -> None:
+        self._filter = key
+        for k, btn in self._filter_btns.items():
+            btn.setChecked(k == key)
+        self.refresh_peers()
+
+    def _matches_filter(self, peer: dict[str, Any]) -> bool:
+        if self._filter == "all":
+            return True
+        st = str(peer.get("state") or "")
+        if self._filter == "awake":
+            return st in ("awake", "sleeping_soon", "waking", "rebooting")
+        if self._filter == "asleep":
+            return st in ("asleep", "hibernating")
+        return st == self._filter
+
+    def refresh_peers(self) -> None:
+        summary = self.monitor.get_summary()
+        self._filter_btns["all"].setText(f"All ({summary['total']})")
+        awake_group = (
+            summary["awake"]
+            + summary["sleeping_soon"]
+            + summary["waking"]
+            + summary["rebooting"]
+        )
+        self._filter_btns["awake"].setText(f"Awake ({awake_group})")
+        self._filter_btns["asleep"].setText(
+            f"Asleep ({summary['asleep'] + summary['hibernating']})"
+        )
+        self._filter_btns["off"].setText(f"Off ({summary['off']})")
+        self._filter_btns["offline"].setText(f"Offline ({summary['offline']})")
+
+        if self.monitor.effective_secret():
+            self.secret_badge.setText("🔒 Paired secret active")
+            self.secret_badge.setStyleSheet("color: #22c55e; font-size: 8.5pt;")
+        else:
+            self.secret_badge.setText("⚠ No pairing secret (Settings → Pairing)")
+            self.secret_badge.setStyleSheet("color: #f59e0b; font-size: 8.5pt;")
+
+        peers = [p for p in self.monitor.list_peers() if self._matches_filter(p)]
+        delay = self.monitor.config.sleep_delay_sec
+
+        # Rebuild cleanly while preserving widgets for existing peers
+        seen_ids: set[str] = set()
+        # Remove trailing stretch temporarily
+        while self.cards_layout.count() > 0:
+            item = self.cards_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+
+        for peer in peers:
+            pid = str(peer["id"])
+            seen_ids.add(pid)
+            card = self._cards.get(pid)
+            if card is None:
+                card = PeerCard(peer, sleep_delay_sec=delay, parent=self.card_container)
+                card.wake_requested.connect(self._on_wake)
+                card.sleep_requested.connect(self._on_sleep)
+                card.cancel_requested.connect(self._on_cancel_sleep)
+                card.reboot_requested.connect(self._on_reboot)
+                card.shutdown_requested.connect(self._on_shutdown)
+                card.launch_requested.connect(self._on_launch)
+                card.edit_requested.connect(self._on_edit_peer)
+                self._cards[pid] = card
+            else:
+                card.update_peer(peer, sleep_delay_sec=delay)
+            self.cards_layout.addWidget(card)
+
+        for stale_id in [k for k in self._cards if k not in seen_ids]:
+            old = self._cards.pop(stale_id)
+            old.deleteLater()
+
+        if not peers:
+            empty = QtWidgets.QLabel("No matching devices. Click 'Scan LAN' or '+ Add Device'.")
+            empty.setStyleSheet("color: #64748b; padding: 32px;")
+            empty.setAlignment(
+                QtCore.Qt.AlignmentFlag.AlignCenter
+                if hasattr(QtCore.Qt, "AlignmentFlag")
+                else QtCore.Qt.AlignCenter
+            )
+            self.cards_layout.addWidget(empty)
+
+        self.cards_layout.addStretch(1)
+        if self.tray is not None:
+            self.tray.refresh()
+
+    def _tick_countdowns(self) -> None:
+        any_soon = False
+        for card in self._cards.values():
+            if str(card.peer.get("state")) == "sleeping_soon":
+                card.refresh_countdown()
+                any_soon = True
+        if any_soon and self.tray is not None:
+            self.tray.refresh()
+
+    def _on_state_transition(self, peer: PeerRecord, old_s: str, new_s: str) -> None:
+        if self.tray is not None:
+            self.tray.notify_transition(peer, old_s, new_s)
+        if peer.is_self and new_s == "sleeping_soon":
+            self.status_bar.showMessage(
+                "Remote sleep requested on this PC — click Cancel Sleep to abort!"
+            )
+
+    def _on_wake(self, peer_id: str) -> None:
+        res = self.monitor.wake_peer(peer_id)
+        if res.get("ok"):
+            self.status_bar.showMessage(f"Sent WoL magic packet to {res.get('peer')} ({res.get('mac')})")
+        else:
+            self.status_bar.showMessage(f"Wake failed: {res.get('error')}")
+
+    def _on_sleep(self, peer_id: str) -> None:
+        def worker() -> None:
+            res = self.monitor.sleep_peer(peer_id)
+            msg = (
+                f"Sleep scheduled ({res.get('delay_sec', 0)}s delay — Cancel available)"
+                if res.get("ok")
+                else f"Sleep failed: {res.get('error')}"
+            )
+            self.bridge.status_message.emit(msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cancel_sleep(self, peer_id: str) -> None:
+        def worker() -> None:
+            res = self.monitor.cancel_peer_power(peer_id)
+            msg = "Sleep cancelled." if res.get("ok") else f"Cancel failed: {res.get('error')}"
+            self.bridge.status_message.emit(msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_destructive(self, action_label: str, peer_id: str) -> bool:
+        peer = self.monitor.get_peer(peer_id)
+        name = peer["display_name"] if peer else peer_id
+        yes = (
+            QtWidgets.QMessageBox.StandardButton.Yes
+            if hasattr(QtWidgets.QMessageBox, "StandardButton")
+            else QtWidgets.QMessageBox.Yes
+        )
+        no = (
+            QtWidgets.QMessageBox.StandardButton.No
+            if hasattr(QtWidgets.QMessageBox, "StandardButton")
+            else QtWidgets.QMessageBox.No
+        )
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            f"Confirm {action_label}",
+            f"Are you sure you want to {action_label.lower()} '{name}'?",
+            yes | no,
+            no,
+        )
+        return ans == yes
+
+    def _on_reboot(self, peer_id: str) -> None:
+        if self.monitor.config.confirm_reboot and not self._confirm_destructive("Reboot", peer_id):
+            return
+        res = self.monitor.reboot_peer(peer_id)
+        self.status_bar.showMessage("Reboot sent." if res.get("ok") else f"Reboot failed: {res.get('error')}")
+
+    def _on_shutdown(self, peer_id: str) -> None:
+        if self.monitor.config.confirm_shutdown and not self._confirm_destructive("Shutdown", peer_id):
+            return
+        res = self.monitor.shutdown_peer(peer_id)
+        self.status_bar.showMessage("Shutdown sent." if res.get("ok") else f"Shutdown failed: {res.get('error')}")
+
+    def _on_launch(self, peer_id: str, action: str) -> None:
+        peer = self.monitor.get_peer(peer_id)
+        if peer is None:
+            return
+        ok, msg = launch_action(action, peer, self.monitor.config)
+        self.status_bar.showMessage(msg if ok else f"Launch failed: {msg}")
+
+    def _on_edit_peer(self, peer_id: str) -> None:
+        peer = self.monitor.get_peer(peer_id)
+        if peer is None:
+            return
+        dlg = PeerEditDialog(peer, self)
+        if exec_dialog(dlg):
+            if dlg.delete_requested:
+                self.monitor.remove_peer(peer_id)
+                self.status_bar.showMessage(f"Removed {peer['display_name']}")
+                return
+            try:
+                self.monitor.update_peer(peer_id, dlg.values())
+                self.status_bar.showMessage(f"Updated {peer['display_name']}")
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, str(exc))
+
+    def add_device(self) -> None:
+        dlg = PeerEditDialog(None, self)
+        if exec_dialog(dlg):
+            vals = dlg.values()
+            if not vals["ip"] and not vals["mac"]:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, "Enter at least an IP or MAC address.")
+                return
+            try:
+                self.monitor.add_manual_peer(**{k: v for k, v in vals.items()})
+                self.status_bar.showMessage(f"Added device {vals['alias'] or vals['name'] or vals['ip']}")
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(self, APP_NAME, str(exc))
+
+    def scan_network(self) -> None:
+        self.scan_btn.setEnabled(False)
+        self.status_bar.showMessage("Scanning local network…")
+
+        def worker() -> None:
+            res = self.monitor.trigger_discovery(sweep_subnet=True)
+            msg = f"Scan complete — {res.get('imported_arp', 0)} new device(s) imported"
+            self.bridge.scan_done.emit(msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(str)
+    def _on_scan_done(self, msg: str) -> None:
+        self.scan_btn.setEnabled(True)
+        self.status_bar.showMessage(msg)
+        self.refresh_peers()
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(self.monitor.config, self.repo_dir, self)
+        if exec_dialog(dlg):
+            new_cfg = dlg.result_config()
+            if new_cfg is not None:
+                self.monitor.reload_config(new_cfg)
+                self.refresh_peers()
+                self.status_bar.showMessage("Settings saved.")
+
+    def raise_dashboard(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def closeEvent(self, event: Any) -> None:
+        if not self._quitting and self.tray is not None and self.tray.isVisible():
+            event.ignore()
+            self.hide()
+            return
+        super().closeEvent(event)
+
+    def quit_app(self) -> None:
+        self._quitting = True
+        self.monitor.stop()
+        if self.tray is not None:
+            self.tray.hide()
+        app = QtWidgets.QApplication.instance()
+        if app is not None:
+            app.quit()

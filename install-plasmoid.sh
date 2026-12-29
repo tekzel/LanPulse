@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WIDGET_DIR="$SCRIPT_DIR/plasmoid/org.tekzel.lanpulse.widget"
+WIDGET_ID="org.tekzel.lanpulse.widget"
+
+if ! command -v kpackagetool6 >/dev/null 2>&1; then
+    echo "Error: kpackagetool6 not found (KDE Plasma 6 required for panel widget)." >&2
+    exit 1
+fi
+
+if kpackagetool6 --type Plasma/Applet --show "$WIDGET_ID" >/dev/null 2>&1; then
+    kpackagetool6 --type Plasma/Applet --upgrade "$WIDGET_DIR"
+    echo "Upgraded Plasma 6 widget: $WIDGET_ID"
+else
+    kpackagetool6 --type Plasma/Applet --install "$WIDGET_DIR"
+    echo "Installed Plasma 6 widget: $WIDGET_ID"
+fi
+
+echo "Tip: Right-click your Plasma 6 panel -> Add Widgets -> search 'LanPulse'."

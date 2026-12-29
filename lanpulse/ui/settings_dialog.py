@@ -1,0 +1,368 @@
+"""Settings dialog and Add/Edit device dialog for LanPulse."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from typing import Any, Optional
+
+from lanpulse import MAX_SLEEP_DELAY_SEC, MIN_SLEEP_DELAY_SEC
+from lanpulse.config import AppConfig, generate_secret, load_effective_secret
+from lanpulse.netinfo import get_local_host_info
+from lanpulse.qt_compat import QtCore, QtWidgets
+
+
+def _autostart_path() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return Path(base) / "autostart" / "org.tekzel.lanpulse.desktop"
+
+
+def sync_autostart_entry(enabled: bool, repo_dir: Path) -> None:
+    target = _autostart_path()
+    if not enabled:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    main_py = repo_dir / "main.py"
+    target.write_text(
+        f"[Desktop Entry]\n"
+        f"Type=Application\n"
+        f"Name=LanPulse\n"
+        f"Comment=Peer-to-peer network status monitor and Wake-on-LAN\n"
+        f"Exec=python3 \"{main_py}\" --minimized\n"
+        f"Path={repo_dir}\n"
+        f"Icon=org.tekzel.lanpulse\n"
+        f"Terminal=false\n"
+        f"Categories=Network;System;Qt;\n"
+        f"X-KDE-autostart-after=panel\n",
+        encoding="utf-8",
+    )
+
+
+class SettingsDialog(QtWidgets.QDialog):
+    """Tabbed configuration dialog for power delays, pairing secret, notifications, and apps."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        repo_dir: Path,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("LanPulse Settings")
+        self.setMinimumWidth(500)
+        self._orig_config = config
+        self._repo_dir = repo_dir
+        self._result_config: Optional[AppConfig] = None
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QtWidgets.QVBoxLayout(self)
+        tabs = QtWidgets.QTabWidget()
+        root.addWidget(tabs)
+
+        # --- Tab 1: General & Power ---
+        gen_tab = QtWidgets.QWidget()
+        gen_form = QtWidgets.QFormLayout(gen_tab)
+        gen_form.setSpacing(10)
+
+        self.sleep_delay_spin = QtWidgets.QSpinBox()
+        self.sleep_delay_spin.setRange(MIN_SLEEP_DELAY_SEC, MAX_SLEEP_DELAY_SEC)
+        self.sleep_delay_spin.setSuffix(" seconds")
+        self.sleep_delay_spin.setValue(self._orig_config.sleep_delay_sec)
+        self.sleep_delay_spin.setToolTip(
+            "Delay before remote Sleep actually suspends the computer (0 = immediate)."
+        )
+        gen_form.addRow("Sleep delay (cancellable):", self.sleep_delay_spin)
+
+        self.confirm_reboot_cb = QtWidgets.QCheckBox("Require confirmation before Reboot")
+        self.confirm_reboot_cb.setChecked(self._orig_config.confirm_reboot)
+        gen_form.addRow("", self.confirm_reboot_cb)
+
+        self.confirm_shutdown_cb = QtWidgets.QCheckBox("Require confirmation before Shutdown")
+        self.confirm_shutdown_cb.setChecked(self._orig_config.confirm_shutdown)
+        gen_form.addRow("", self.confirm_shutdown_cb)
+
+        self.show_self_cb = QtWidgets.QCheckBox("Show this computer in the peer list")
+        self.show_self_cb.setChecked(self._orig_config.show_self_in_list)
+        gen_form.addRow("", self.show_self_cb)
+
+        self.autostart_cb = QtWidgets.QCheckBox("Start LanPulse minimized on login")
+        self.autostart_cb.setChecked(self._orig_config.autostart or _autostart_path().exists())
+        gen_form.addRow("", self.autostart_cb)
+
+        tabs.addTab(gen_tab, "General & Power")
+
+        # --- Tab 2: Pairing & Security ---
+        sec_tab = QtWidgets.QWidget()
+        sec_layout = QtWidgets.QVBoxLayout(sec_tab)
+        sec_layout.setSpacing(10)
+
+        intro = QtWidgets.QLabel(
+            "All paired PCs share the same cluster secret key to authenticate\n"
+            "state announcements and remote Sleep / Reboot / Shutdown commands."
+        )
+        intro.setWordWrap(True)
+        sec_layout.addWidget(intro)
+
+        key_row = QtWidgets.QHBoxLayout()
+        self.secret_edit = QtWidgets.QLineEdit()
+        self.secret_edit.setEchoMode(
+            QtWidgets.QLineEdit.EchoMode.Password
+            if hasattr(QtWidgets.QLineEdit, "EchoMode")
+            else QtWidgets.QLineEdit.Password
+        )
+        self.secret_edit.setPlaceholderText("Paste or generate a shared secret key…")
+        self.secret_edit.setText(load_effective_secret(self._orig_config))
+        key_row.addWidget(self.secret_edit, 1)
+
+        self.reveal_btn = QtWidgets.QPushButton("Show")
+        self.reveal_btn.setCheckable(True)
+        self.reveal_btn.toggled.connect(self._toggle_secret_visibility)
+        key_row.addWidget(self.reveal_btn)
+        sec_layout.addLayout(key_row)
+
+        key_actions = QtWidgets.QHBoxLayout()
+        gen_btn = QtWidgets.QPushButton("Generate New Key")
+        gen_btn.clicked.connect(lambda: self.secret_edit.setText(generate_secret()))
+        copy_btn = QtWidgets.QPushButton("Copy Key")
+        copy_btn.clicked.connect(self._copy_secret)
+        apply_agent_btn = QtWidgets.QPushButton("Apply to Local Agent…")
+        apply_agent_btn.clicked.connect(self._apply_to_local_agent)
+        key_actions.addWidget(gen_btn)
+        key_actions.addWidget(copy_btn)
+        key_actions.addWidget(apply_agent_btn)
+        key_actions.addStretch(1)
+        sec_layout.addLayout(key_actions)
+
+        self.agent_status_label = QtWidgets.QLabel(f"Agent key file: {self._orig_config.secret_file}")
+        self.agent_status_label.setStyleSheet("color: #94a3b8;")
+        sec_layout.addWidget(self.agent_status_label)
+        sec_layout.addStretch(1)
+        tabs.addTab(sec_tab, "Pairing & Security")
+
+        # --- Tab 3: Notifications ---
+        notif_tab = QtWidgets.QWidget()
+        notif_layout = QtWidgets.QVBoxLayout(notif_tab)
+        self.notify_enabled_cb = QtWidgets.QCheckBox("Enable desktop notifications")
+        self.notify_enabled_cb.setChecked(self._orig_config.notify_enabled)
+        self.notify_awake_cb = QtWidgets.QCheckBox("Notify when a computer wakes up")
+        self.notify_awake_cb.setChecked(self._orig_config.notify_on_awake)
+        self.notify_asleep_cb = QtWidgets.QCheckBox("Notify when a computer goes to sleep")
+        self.notify_asleep_cb.setChecked(self._orig_config.notify_on_asleep)
+        self.notify_off_cb = QtWidgets.QCheckBox("Notify when a computer shuts down")
+        self.notify_off_cb.setChecked(self._orig_config.notify_on_off)
+        self.notify_offline_cb = QtWidgets.QCheckBox("Notify when a computer unexpectedly goes offline")
+        self.notify_offline_cb.setChecked(self._orig_config.notify_on_offline)
+        self.notify_warn_cb = QtWidgets.QCheckBox("Urgent warning on this PC when remote Sleep countdown starts")
+        self.notify_warn_cb.setChecked(self._orig_config.notify_on_sleep_warning)
+
+        for w in (
+            self.notify_enabled_cb,
+            self.notify_awake_cb,
+            self.notify_asleep_cb,
+            self.notify_off_cb,
+            self.notify_offline_cb,
+            self.notify_warn_cb,
+        ):
+            notif_layout.addWidget(w)
+        notif_layout.addStretch(1)
+        tabs.addTab(notif_tab, "Notifications")
+
+        # --- Tab 4: Quick Launch & Network ---
+        net_tab = QtWidgets.QWidget()
+        net_form = QtWidgets.QFormLayout(net_tab)
+        net_form.setSpacing(8)
+
+        self.ssh_user_edit = QtWidgets.QLineEdit(self._orig_config.default_ssh_user)
+        self.ssh_user_edit.setPlaceholderText("(optional default username)")
+        net_form.addRow("Default SSH user:", self.ssh_user_edit)
+
+        self.term_edit = QtWidgets.QLineEdit(self._orig_config.terminal_cmd)
+        self.term_edit.setPlaceholderText("auto (konsole / gnome-terminal / …)")
+        net_form.addRow("Terminal command:", self.term_edit)
+
+        self.fm_edit = QtWidgets.QLineEdit(self._orig_config.file_manager_cmd)
+        self.fm_edit.setPlaceholderText("auto (dolphin / nemo / nautilus / …)")
+        net_form.addRow("File manager:", self.fm_edit)
+
+        self.rdp_edit = QtWidgets.QLineEdit(self._orig_config.rdp_cmd)
+        self.rdp_edit.setPlaceholderText("auto (krdc / remmina / …)")
+        net_form.addRow("RDP / VNC client:", self.rdp_edit)
+
+        self.poll_spin = QtWidgets.QSpinBox()
+        self.poll_spin.setRange(5, 300)
+        self.poll_spin.setSuffix(" s")
+        self.poll_spin.setValue(self._orig_config.poll_interval_sec)
+        net_form.addRow("Ping fallback interval:", self.poll_spin)
+
+        local = get_local_host_info(agent_port=self._orig_config.agent_tcp_port)
+        wol_text = (
+            f"Ready ({local['interface']} · {local['mac']})"
+            if local.get("wol_enabled")
+            else f"Check BIOS/NIC ({local.get('interface') or 'none'} · {local.get('mac') or 'no MAC'})"
+        )
+        wol_label = QtWidgets.QLabel(wol_text)
+        wol_label.setStyleSheet("color: #22c55e;" if local.get("wol_enabled") else "color: #f59e0b;")
+        net_form.addRow("Local WoL status:", wol_label)
+
+        tabs.addTab(net_tab, "Launch & Network")
+
+        # Buttons
+        buttons = QtWidgets.QDialogButtonBox(
+            (QtWidgets.QDialogButtonBox.StandardButton.Save | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+            if hasattr(QtWidgets.QDialogButtonBox, "StandardButton")
+            else (QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        )
+        buttons.accepted.connect(self._on_save)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def _toggle_secret_visibility(self, checked: bool) -> None:
+        self.reveal_btn.setText("Hide" if checked else "Show")
+        mode = (
+            (QtWidgets.QLineEdit.EchoMode.Normal if checked else QtWidgets.QLineEdit.EchoMode.Password)
+            if hasattr(QtWidgets.QLineEdit, "EchoMode")
+            else (QtWidgets.QLineEdit.Normal if checked else QtWidgets.QLineEdit.Password)
+        )
+        self.secret_edit.setEchoMode(mode)
+
+    def _copy_secret(self) -> None:
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(self.secret_edit.text().strip())
+            self.agent_status_label.setText("Copied secret key to clipboard.")
+
+    def _apply_to_local_agent(self) -> None:
+        key = self.secret_edit.text().strip()
+        if not key:
+            QtWidgets.QMessageBox.warning(self, "LanPulse", "Enter or generate a secret key first.")
+            return
+        helper = self._repo_dir / "scripts" / "lanpulse-set-key.sh"
+        if not helper.exists():
+            QtWidgets.QMessageBox.warning(self, "LanPulse", f"Helper not found: {helper}")
+            return
+        try:
+            proc = subprocess.run(
+                ["pkexec", str(helper), key],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if proc.returncode == 0:
+                self.agent_status_label.setText("Updated local agent key and reloaded service.")
+            else:
+                msg = (proc.stderr or proc.stdout or "pkexec cancelled or failed").strip()
+                QtWidgets.QMessageBox.warning(self, "LanPulse", f"Failed updating agent key:\n{msg}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            QtWidgets.QMessageBox.warning(self, "LanPulse", f"Error launching pkexec:\n{exc}")
+
+    def _on_save(self) -> None:
+        cfg = AppConfig.from_dict(self._orig_config.to_dict())
+        cfg.sleep_delay_sec = self.sleep_delay_spin.value()
+        cfg.confirm_reboot = self.confirm_reboot_cb.isChecked()
+        cfg.confirm_shutdown = self.confirm_shutdown_cb.isChecked()
+        cfg.show_self_in_list = self.show_self_cb.isChecked()
+        cfg.autostart = self.autostart_cb.isChecked()
+        cfg.cluster_secret = self.secret_edit.text().strip()
+        cfg.notify_enabled = self.notify_enabled_cb.isChecked()
+        cfg.notify_on_awake = self.notify_awake_cb.isChecked()
+        cfg.notify_on_asleep = self.notify_asleep_cb.isChecked()
+        cfg.notify_on_off = self.notify_off_cb.isChecked()
+        cfg.notify_on_offline = self.notify_offline_cb.isChecked()
+        cfg.notify_on_sleep_warning = self.notify_warn_cb.isChecked()
+        cfg.default_ssh_user = self.ssh_user_edit.text().strip()
+        cfg.terminal_cmd = self.term_edit.text().strip()
+        cfg.file_manager_cmd = self.fm_edit.text().strip()
+        cfg.rdp_cmd = self.rdp_edit.text().strip()
+        cfg.poll_interval_sec = self.poll_spin.value()
+        cfg.clamp()
+        cfg.save()
+        sync_autostart_entry(cfg.autostart, self._repo_dir)
+        self._result_config = cfg
+        self.accept()
+
+    def result_config(self) -> Optional[AppConfig]:
+        return self._result_config
+
+
+class PeerEditDialog(QtWidgets.QDialog):
+    """Dialog to add an unmanaged LAN device or edit an existing peer."""
+
+    def __init__(
+        self,
+        peer: Optional[dict[str, Any]] = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.is_edit = peer is not None
+        self.setWindowTitle("Edit Device" if self.is_edit else "Add LAN Device")
+        self.setMinimumWidth(380)
+        self._peer = peer or {}
+        self.delete_requested = False
+
+        layout = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(8)
+
+        self.name_edit = QtWidgets.QLineEdit(str(self._peer.get("name") or ""))
+        self.alias_edit = QtWidgets.QLineEdit(str(self._peer.get("alias") or ""))
+        self.ip_edit = QtWidgets.QLineEdit(str(self._peer.get("ip") or ""))
+        self.mac_edit = QtWidgets.QLineEdit(str(self._peer.get("mac") or ""))
+        self.mac_edit.setPlaceholderText("aa:bb:cc:dd:ee:ff")
+        self.ssh_user_edit = QtWidgets.QLineEdit(str(self._peer.get("ssh_user") or ""))
+        self.share_url_edit = QtWidgets.QLineEdit(str(self._peer.get("share_url") or ""))
+        self.share_url_edit.setPlaceholderText("optional, e.g. smb://10.0.0.5/share")
+        self.pinned_cb = QtWidgets.QCheckBox("Pin to top of list")
+        self.pinned_cb.setChecked(bool(self._peer.get("pinned", False)))
+        self.muted_cb = QtWidgets.QCheckBox("Mute notifications for this device")
+        self.muted_cb.setChecked(bool(self._peer.get("muted", False)))
+
+        form.addRow("Hostname:", self.name_edit)
+        form.addRow("Display alias:", self.alias_edit)
+        form.addRow("IP address:", self.ip_edit)
+        form.addRow("MAC address (WoL):", self.mac_edit)
+        form.addRow("SSH user:", self.ssh_user_edit)
+        form.addRow("Share URL:", self.share_url_edit)
+        form.addRow("", self.pinned_cb)
+        form.addRow("", self.muted_cb)
+        layout.addLayout(form)
+
+        bottom = QtWidgets.QHBoxLayout()
+        if self.is_edit and not self._peer.get("is_self"):
+            del_btn = QtWidgets.QPushButton("Remove")
+            del_btn.setStyleSheet("color: #f87171;")
+            del_btn.clicked.connect(self._on_delete)
+            bottom.addWidget(del_btn)
+        bottom.addStretch(1)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            (QtWidgets.QDialogButtonBox.StandardButton.Save | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+            if hasattr(QtWidgets.QDialogButtonBox, "StandardButton")
+            else (QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        bottom.addWidget(buttons)
+        layout.addLayout(bottom)
+
+    def _on_delete(self) -> None:
+        self.delete_requested = True
+        self.accept()
+
+    def values(self) -> dict[str, Any]:
+        return {
+            "name": self.name_edit.text().strip(),
+            "alias": self.alias_edit.text().strip(),
+            "ip": self.ip_edit.text().strip(),
+            "mac": self.mac_edit.text().strip(),
+            "ssh_user": self.ssh_user_edit.text().strip(),
+            "share_url": self.share_url_edit.text().strip(),
+            "pinned": self.pinned_cb.isChecked(),
+            "muted": self.muted_cb.isChecked(),
+        }

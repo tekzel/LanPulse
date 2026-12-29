@@ -119,9 +119,11 @@ echo "  (Or enter the same password in Settings -> Pairing & Security.)"
 echo ""
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi "Status: active"; then
+    LOCAL_SUBNET="$(ip -o -4 route show scope link 2>/dev/null | awk '!/docker|br-|virbr|veth/ {print $1; exit}' || true)"
+    [ -z "$LOCAL_SUBNET" ] && LOCAL_SUBNET="192.168.0.0/16"
     echo "UFW firewall is active! Allow LAN traffic with:"
-    echo "  sudo ufw allow from 10.0.0.0/24 to any port 47555 proto udp"
-    echo "  sudo ufw allow from 10.0.0.0/24 to any port 47557 proto tcp"
+    echo "  sudo ufw allow from $LOCAL_SUBNET to any port 47555 proto udp"
+    echo "  sudo ufw allow from $LOCAL_SUBNET to any port 47557 proto tcp"
 fi
 if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
     echo "firewalld is active! Allow LAN traffic with:"

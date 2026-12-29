@@ -7,6 +7,7 @@ SECRET=""
 PASSWORD=""
 ENABLE_WOL=0
 AUTOSTART=0
+SERVICE_ARGS=()
 
 usage() {
     cat <<EOF
@@ -20,11 +21,17 @@ Roles:
   --plasmoid-only   Install only the KDE Plasma 6 desktop widget
 
 Options:
-  --password <PW>   Seed password to deterministically derive the shared cluster key
-  --secret <KEY>    Raw pre-shared cluster secret key (alternative to --password)
-  --enable-wol      Enable NetworkManager Wake-on-LAN (magic) on wired Ethernet profiles
-  --autostart       Enable autostart on login (--minimized)
-  -h, --help        Show this help
+  --password <PW>         Seed password to deterministically derive the shared cluster key
+  --secret <KEY>          Raw pre-shared cluster secret key (alternative to --password)
+  --enable-wol            Enable NetworkManager Wake-on-LAN (magic) on wired Ethernet profiles
+  --autostart             Enable autostart on login (--minimized)
+  --install-ssh           Install/enable SSH & SFTP (openssh-server) on clients without prompting
+  --install-samba, --install-smb
+                          Install/enable Samba (SMB file sharing) on clients without prompting
+  --install-rdp           Install/enable desktop-appropriate RDP server on clients without prompting
+  --install-all-services  Install/enable SSH, Samba, and RDP on clients without prompting
+  --skip-services         Skip client SSH/Samba/RDP service checks and prompts
+  -h, --help              Show this help
 EOF
 }
 
@@ -56,6 +63,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --autostart)
             AUTOSTART=1
+            shift
+            ;;
+        --install-ssh|--install-samba|--install-smb|--install-rdp|--install-all-services|--skip-services)
+            SERVICE_ARGS+=("$1")
             shift
             ;;
         -h|--help)
@@ -100,6 +111,7 @@ case "$MODE" in
         bash "$SCRIPT_DIR/install-desktop.sh" --role server "${DESKTOP_ARGS[@]}"
         ;;
     --client)
+        bash "$SCRIPT_DIR/scripts/setup-client-services.sh" "${SERVICE_ARGS[@]}"
         run_agent
         bash "$SCRIPT_DIR/install-desktop.sh" --role client "${DESKTOP_ARGS[@]}"
         ;;

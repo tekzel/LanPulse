@@ -57,6 +57,16 @@ To add the desktop widget on Altair: **Right-click your desktop → Add Widgets�
 ./install.sh --client --autostart --enable-wol --password "<YOUR_PAIRING_PASSWORD>"
 ```
 
+During client installation, LanPulse automatically checks whether **SSH / Files (SFTP, port 22)**, **Samba (SMB, port 445)**, and **RDP (port 3389)** are installed and active, and prompts to install/enable any missing servers (`krdp` on KDE Plasma 6, `gnome-remote-desktop` on GNOME, or `xrdp` on Linux Mint/X11).
+
+Non-interactive flags: `--install-ssh`, `--install-samba` (alias `--install-smb`), `--install-rdp`, `--install-all-services`, or `--skip-services`.
+
+To run this check standalone on an already-installed client PC:
+
+```bash
+~/.local/share/lanpulse-src/scripts/setup-client-services.sh
+```
+
 You can also pair or change the password anytime in **Settings → Pairing & Security** (click **Derive & Apply to Local Agent…**).
 
 ## Ports Used

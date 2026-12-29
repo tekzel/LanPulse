@@ -127,6 +127,12 @@ PlasmoidItem {
         });
     }
 
+    function setPeerPinned(peerId, pinned) {
+        postJson("/api/peers/" + encodeURIComponent(peerId) + "/pin", {
+            pinned: Boolean(pinned)
+        });
+    }
+
     function triggerScan() {
         postJson("/api/discover", { sweep: true });
     }

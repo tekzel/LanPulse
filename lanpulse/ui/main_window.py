@@ -289,7 +289,7 @@ class MainWindow(QtWidgets.QMainWindow):
         filter_row.addWidget(self.secret_badge)
         layout.addLayout(filter_row)
 
-        # Scroll area for collapsible 3-branch peer tree
+        # Scroll area for collapsible 4-branch peer tree
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         self.scroll_area = scroll
@@ -300,6 +300,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cards_layout.setSpacing(10)
 
         self._branches: dict[str, CollapsibleBranch] = {
+            "pinned": CollapsibleBranch(
+                "pinned", "Pinned Devices", expanded=True, parent=self.card_container
+            ),
             "managed": CollapsibleBranch(
                 "managed", "Managed Devices (Agent)", expanded=True, parent=self.card_container
             ),
@@ -313,7 +316,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 parent=self.card_container,
             ),
         }
-        for key in ("managed", "identified", "unidentified"):
+        for key in ("pinned", "managed", "identified", "unidentified"):
             self.cards_layout.addWidget(self._branches[key])
 
         self._empty_label = QtWidgets.QLabel(
@@ -390,24 +393,20 @@ class MainWindow(QtWidgets.QMainWindow):
         vbar = self.scroll_area.verticalScrollBar()
         saved_scroll = vbar.value()
 
+        branch_keys = ("pinned", "managed", "identified", "unidentified")
         awake_states = ("awake", "sleeping_soon", "waking", "rebooting")
-        buckets: dict[str, list[str]] = {
-            "managed": [],
-            "identified": [],
-            "unidentified": [],
-        }
-        awake_counts: dict[str, int] = {
-            "managed": 0,
-            "identified": 0,
-            "unidentified": 0,
-        }
+        buckets: dict[str, list[str]] = {k: [] for k in branch_keys}
+        awake_counts: dict[str, int] = {k: 0 for k in branch_keys}
         seen_ids: set[str] = set()
         for peer in peers:
             pid = str(peer["id"])
             seen_ids.add(pid)
             group = str(peer.get("device_group") or "")
             if group not in buckets:
-                group = "managed" if peer.get("managed") else "unidentified"
+                if peer.get("pinned"):
+                    group = "pinned"
+                else:
+                    group = "managed" if peer.get("managed") else "unidentified"
             buckets[group].append(pid)
             if str(peer.get("state") or "") in awake_states:
                 awake_counts[group] += 1
@@ -424,13 +423,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 card.edit_requested.connect(self._on_edit_peer)
                 card.identify_requested.connect(self._on_identify_peer)
                 card.details_requested.connect(self._on_details_peer)
+                card.pin_toggled.connect(self._on_toggle_pin)
                 self._cards[pid] = card
             else:
                 card.update_peer(peer, sleep_delay_sec=delay)
 
         stale_ids = [k for k in self._cards if k not in seen_ids]
         structural = bool(stale_ids)
-        for key in ("managed", "identified", "unidentified"):
+        for key in branch_keys:
             branch = self._branches[key]
             target_visible = len(buckets[key]) > 0 or (
                 key == "managed" and self._filter == "all" and bool(peers)
@@ -447,7 +447,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 old.setParent(None)
                 old.deleteLater()
 
-            for key in ("managed", "identified", "unidentified"):
+            for key in branch_keys:
                 branch = self._branches[key]
                 branch.set_counts(len(buckets[key]), awake_counts[key])
                 branch.sync_cards(buckets[key], self._cards)
@@ -604,6 +604,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bridge.status_message.emit(msg)
 
         threading.Thread(target=worker, daemon=True, name="lanpulse-identify").start()
+
+    def _on_toggle_pin(self, peer_id: str, pinned: bool) -> None:
+        if self.monitor.set_peer_pinned(peer_id, pinned):
+            peer = self.monitor.get_peer(peer_id)
+            name = peer["display_name"] if peer else peer_id
+            self.status_bar.showMessage(
+                f"Pinned {name} to top section." if pinned else f"Unpinned {name}."
+            )
 
     def _on_details_peer(self, peer_id: str) -> None:
         peer = self.monitor.get_peer(peer_id)

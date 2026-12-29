@@ -91,11 +91,14 @@ class TestUITreeAndScroll(unittest.TestCase):
             self._process_events()
 
             try:
-                # Default expand states
+                # Default expand states (pinned is auto-hidden when empty)
+                self.assertTrue(win._branches["pinned"].is_expanded())
+                self.assertFalse(win._branches["pinned"].isVisible())
                 self.assertTrue(win._branches["managed"].is_expanded())
                 self.assertFalse(win._branches["identified"].is_expanded())
                 self.assertFalse(win._branches["unidentified"].is_expanded())
 
+                self.assertEqual(win._branches["pinned"].card_ids, [])
                 self.assertEqual(win._branches["managed"].card_ids, ["altair"])
                 self.assertEqual(len(win._branches["identified"].card_ids), 6)
                 self.assertEqual(len(win._branches["unidentified"].card_ids), 6)
@@ -134,6 +137,23 @@ class TestUITreeAndScroll(unittest.TestCase):
                 self._process_events()
                 self.assertIn("unk-0", win._branches["identified"].card_ids)
                 self.assertNotIn("unk-0", win._branches["unidentified"].card_ids)
+                self.assertEqual(vbar.value(), target_scroll)
+
+                # One-click pinning moves device to top Pinned Devices branch (auto-visible & expanded)
+                win._cards["id-0"].pin_toggled.emit("id-0", True)
+                self._process_events()
+                self.assertTrue(win._branches["pinned"].isVisible())
+                self.assertTrue(win._branches["pinned"].is_expanded())
+                self.assertEqual(win._branches["pinned"].card_ids, ["id-0"])
+                self.assertNotIn("id-0", win._branches["identified"].card_ids)
+                self.assertEqual(vbar.value(), target_scroll)
+
+                # Unpinning moves device back and hides empty Pinned section
+                win._cards["id-0"].pin_toggled.emit("id-0", False)
+                self._process_events()
+                self.assertFalse(win._branches["pinned"].isVisible())
+                self.assertEqual(win._branches["pinned"].card_ids, [])
+                self.assertIn("id-0", win._branches["identified"].card_ids)
                 self.assertEqual(vbar.value(), target_scroll)
             finally:
                 win.close()

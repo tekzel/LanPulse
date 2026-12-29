@@ -14,6 +14,7 @@ Rectangle {
     signal cancelClicked()
     signal launchClicked(string action)
     signal confirmPowerRequested(string action)
+    signal pinToggled(bool pinned)
 
     readonly property string stateKey: String(peer.state || "offline")
     readonly property bool isWakeable: stateKey === "asleep" || stateKey === "hibernating" || stateKey === "off" || stateKey === "offline"
@@ -108,6 +109,16 @@ Rectangle {
                             ? " · " + (peer.device_type || peer.vendor)
                             : "")
                 }
+            }
+
+            PlasmaComponents.ToolButton {
+                visible: !peer.is_self
+                flat: true
+                text: Boolean(peer.pinned) ? "★" : "☆"
+                opacity: Boolean(peer.pinned) ? 1.0 : 0.65
+                PlasmaComponents.ToolTip.text: Boolean(peer.pinned) ? "Unpin from top" : "Pin to top"
+                PlasmaComponents.ToolTip.visible: hovered
+                onClicked: rowRoot.pinToggled(!Boolean(peer.pinned))
             }
 
             // Primary contextual button

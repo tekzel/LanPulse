@@ -89,6 +89,10 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
         self.web_btn.clicked.connect(self._open_web)
         action_row.addWidget(self.web_btn)
 
+        self.pin_btn = QtWidgets.QPushButton("Pin Device")
+        self.pin_btn.clicked.connect(self._toggle_pinned)
+        action_row.addWidget(self.pin_btn)
+
         self.hide_btn = QtWidgets.QPushButton("Hide Device")
         self.hide_btn.clicked.connect(self._toggle_hidden)
         action_row.addWidget(self.hide_btn)
@@ -137,6 +141,10 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
 
         self.ssh_val.setText(str(peer.get("ssh_banner") or "—"))
 
+        is_pinned = bool(peer.get("pinned", False))
+        self.pin_btn.setText("Unpin Device" if is_pinned else "Pin Device")
+        self.pin_btn.setEnabled(not peer.get("is_self", False))
+
         is_hidden = bool(peer.get("hidden", False))
         self.hide_btn.setText("Unhide Device" if is_hidden else "Hide Device")
         self.hide_btn.setEnabled(not peer.get("is_self", False))
@@ -169,6 +177,18 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
             self._populate(updated)
             self.setWindowTitle(f"Device Details — {updated.get('display_name') or updated.get('ip')}")
             self.status_label.setText("Saved display alias.")
+
+    def _toggle_pinned(self) -> None:
+        new_pinned = not bool(self.peer.get("pinned", False))
+        if self.monitor.set_peer_pinned(self.peer_id, new_pinned):
+            updated = self.monitor.get_peer(self.peer_id)
+            if updated:
+                self._populate(updated)
+            self.status_label.setText(
+                "Device pinned to top Pinned Devices section."
+                if new_pinned
+                else "Device unpinned."
+            )
 
     def _toggle_hidden(self) -> None:
         new_hidden = not bool(self.peer.get("hidden", False))

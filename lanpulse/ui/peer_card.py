@@ -61,6 +61,7 @@ class PeerCard(QtWidgets.QFrame):
     edit_requested = Signal(str)
     identify_requested = Signal(str)
     details_requested = Signal(str)
+    pin_toggled = Signal(str, bool)
 
     def __init__(
         self,
@@ -191,6 +192,17 @@ class PeerCard(QtWidgets.QFrame):
         self.vnc_btn.setToolTip("Connect via VNC")
         self.vnc_btn.clicked.connect(lambda: self.launch_requested.emit(self.peer_id, "vnc"))
         btn_row.addWidget(self.vnc_btn)
+
+        self.pin_btn = QtWidgets.QToolButton()
+        self.pin_btn.setCursor(
+            QtCore.Qt.CursorShape.PointingHandCursor
+            if hasattr(QtCore.Qt, "CursorShape")
+            else QtCore.Qt.PointingHandCursor
+        )
+        self.pin_btn.clicked.connect(
+            lambda: self.pin_toggled.emit(self.peer_id, not bool(self.peer.get("pinned", False)))
+        )
+        btn_row.addWidget(self.pin_btn)
 
         self.details_btn = QtWidgets.QToolButton()
         self.details_btn.setText("ℹ")
@@ -365,6 +377,17 @@ class PeerCard(QtWidgets.QFrame):
         self.web_btn.setEnabled(online and has_web)
         self.identify_btn.setVisible(not managed and not is_self)
         self.identify_btn.setEnabled(bool(peer.get("ip")))
+
+        self.pin_btn.setVisible(not is_self)
+        self.pin_btn.setText("★" if pinned else "☆")
+        self.pin_btn.setToolTip(
+            "Unpin from top Pinned section" if pinned else "Pin to top Pinned section"
+        )
+        self.pin_btn.setStyleSheet(
+            "QToolButton { color: #f59e0b; border: 1px solid #f59e0b66; }"
+            if pinned
+            else "QToolButton { color: #94a3b8; }"
+        )
 
         border_color = color if state == "sleeping_soon" else "#334155"
         self.setStyleSheet(

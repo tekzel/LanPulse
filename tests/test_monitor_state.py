@@ -229,12 +229,26 @@ class TestMonitorStateMachine(unittest.TestCase):
         )
         self.assertEqual(
             classify_peer_group(PeerRecord(id="i5", name="192.168.86.22", ip="192.168.86.22", pinned=True)),
-            "identified",
+            "pinned",
+        )
+        self.assertEqual(
+            classify_peer_group(PeerRecord(id="i5m", name="altair", managed=True, pinned=True)),
+            "pinned",
         )
         self.assertEqual(
             classify_peer_group(PeerRecord(id="i6", name="192.168.86.23", ip="192.168.86.23", mdns_name="printer.local")),
             "identified",
         )
+        # Verify set_peer_pinned() promotes an unmanaged device ahead of managed peers
+        self.mon.handle_packet(self._hb())
+        nas = self.mon.add_manual_peer("NAS", "10.0.0.101", "24:5e:be:41:ad:9f")
+        self.assertEqual(self.mon.list_peers()[0]["id"], "altair1")
+        self.assertTrue(self.mon.set_peer_pinned(nas["id"], True))
+        peers_after_pin = self.mon.list_peers()
+        self.assertEqual(peers_after_pin[0]["id"], nas["id"])
+        self.assertEqual(peers_after_pin[0]["device_group"], "pinned")
+        self.assertTrue(self.mon.set_peer_pinned(nas["id"], False))
+        self.assertEqual(self.mon.get_peer(nas["id"])["device_group"], "identified")
         self.assertEqual(
             classify_peer_group(PeerRecord(id="u1", name="192.168.86.30", ip="192.168.86.30")),
             "unidentified",

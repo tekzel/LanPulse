@@ -16,6 +16,7 @@ PlasmaExtras.Representation {
     property string pendingActionPeerName: ""
     property string pendingAction: ""
 
+    property bool expandPinned: true
     property bool expandManaged: true
     property bool expandIdentified: false
     property bool expandUnidentified: false
@@ -35,13 +36,16 @@ PlasmaExtras.Representation {
     }
 
     function classifyGroup(p) {
-        if (p.device_group === "managed" || p.device_group === "identified" || p.device_group === "unidentified") {
+        if (p.device_group === "pinned" || p.device_group === "managed" || p.device_group === "identified" || p.device_group === "unidentified") {
             return p.device_group;
+        }
+        if (p.pinned) {
+            return "pinned";
         }
         if (p.managed) {
             return "managed";
         }
-        if ((p.services && p.services.length > 0) || p.web_url || p.share_url || p.alias || p.pinned) {
+        if ((p.services && p.services.length > 0) || p.web_url || p.share_url || p.alias) {
             return "identified";
         }
         if (p.netbios_name || p.mdns_name || p.rdns_name || p.http_title) {
@@ -55,6 +59,9 @@ PlasmaExtras.Representation {
     }
 
     function isBranchExpanded(groupKey) {
+        if (groupKey === "pinned") {
+            return fullRoot.expandPinned;
+        }
         if (groupKey === "managed") {
             return fullRoot.expandManaged;
         }
@@ -65,7 +72,9 @@ PlasmaExtras.Representation {
     }
 
     function toggleBranch(groupKey) {
-        if (groupKey === "managed") {
+        if (groupKey === "pinned") {
+            fullRoot.expandPinned = !fullRoot.expandPinned;
+        } else if (groupKey === "managed") {
             fullRoot.expandManaged = !fullRoot.expandManaged;
         } else if (groupKey === "identified") {
             fullRoot.expandIdentified = !fullRoot.expandIdentified;
@@ -80,11 +89,13 @@ PlasmaExtras.Representation {
         var list = fullRoot.plasmoidItem.peers || [];
         var newMap = ({});
         var buckets = {
+            pinned: [],
             managed: [],
             identified: [],
             unidentified: []
         };
         var awakeCounts = {
+            pinned: 0,
             managed: 0,
             identified: 0,
             unidentified: 0
@@ -109,6 +120,7 @@ PlasmaExtras.Representation {
         fullRoot.dataRevision += 1;
 
         var specs = [
+            { key: "pinned", title: "Pinned Devices" },
             { key: "managed", title: "Managed Devices (Agent)" },
             { key: "identified", title: "Identified Devices" },
             { key: "unidentified", title: "Unidentified Devices" }
@@ -220,7 +232,7 @@ PlasmaExtras.Representation {
             PlasmaExtras.Heading {
                 Layout.fillWidth: true
                 level: 3
-                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.0")
+                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.1")
             }
 
             PlasmaComponents.ToolButton {
@@ -448,6 +460,7 @@ PlasmaExtras.Representation {
                                 onSleepClicked: fullRoot.plasmoidItem.sleepPeer(delegateRoot.peerId)
                                 onCancelClicked: fullRoot.plasmoidItem.cancelPeerPower(delegateRoot.peerId)
                                 onLaunchClicked: function(action) { fullRoot.plasmoidItem.launchAction(delegateRoot.peerId, action); }
+                                onPinToggled: function(pinned) { fullRoot.plasmoidItem.setPeerPinned(delegateRoot.peerId, pinned); }
                                 onConfirmPowerRequested: function(action) {
                                     var cur = livePeer || {};
                                     fullRoot.pendingActionPeerId = delegateRoot.peerId;

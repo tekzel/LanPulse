@@ -186,6 +186,16 @@ class TestAgentAndLocalAPI(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(wake_resp["ok"])
 
+        code, pin_resp = self._post(f"/api/peers/{self.agent.peer_id}/pin", {"pinned": True})
+        self.assertEqual(code, 200)
+        self.assertTrue(pin_resp["ok"])
+        self.assertEqual(self.mon.get_peer(self.agent.peer_id)["device_group"], "pinned")
+
+        code, unpin_resp = self._post(f"/api/peers/{self.agent.peer_id}/pin", {"pinned": False})
+        self.assertEqual(code, 200)
+        self.assertTrue(unpin_resp["ok"])
+        self.assertEqual(self.mon.get_peer(self.agent.peer_id)["device_group"], "managed")
+
     def test_logind_loop_attaches_glib_mainloop(self) -> None:
         try:
             import dbus  # noqa: F401

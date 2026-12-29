@@ -48,12 +48,14 @@ _UNIDENTIFIED_DEVICE_TYPES = frozenset({"", "unknown device", "phone / tablet"})
 
 
 def classify_peer_group(peer: "PeerRecord") -> str:
-    """Classify peer into one of 3 UI tree branches: 'managed', 'identified', 'unidentified'."""
+    """Classify peer into one of 4 UI tree branches: 'pinned', 'managed', 'identified', 'unidentified'."""
+    if peer.pinned:
+        return "pinned"
     if peer.managed:
         return "managed"
     if peer.services or peer.web_url or peer.share_url:
         return "identified"
-    if peer.alias.strip() or peer.pinned:
+    if peer.alias.strip():
         return "identified"
     if peer.netbios_name or peer.mdns_name or peer.rdns_name or peer.http_title:
         return "identified"
@@ -860,9 +862,10 @@ class LanPulseMonitor:
                 return [me.to_dict(now=now)] if me is not None else []
         show_self = self.config.show_self_in_list if include_self is None else include_self
         group_order = {
-            "managed": 0,
-            "identified": 1,
-            "unidentified": 2,
+            "pinned": 0,
+            "managed": 1,
+            "identified": 2,
+            "unidentified": 3,
         }
         state_order = {
             "sleeping_soon": 0,
@@ -883,7 +886,7 @@ class LanPulseMonitor:
             items.sort(
                 key=lambda p: (
                     group_order.get(classify_peer_group(p), 9),
-                    0 if p.pinned else 1,
+                    0 if p.managed else 1,
                     state_order.get(p.state, 9),
                     p.display_name.lower(),
                 )
@@ -1471,6 +1474,16 @@ class LanPulseMonitor:
             if peer is None or peer.is_self:
                 return False
             peer.hidden = bool(hidden)
+        self._emit_changed()
+        self._persist_now()
+        return True
+
+    def set_peer_pinned(self, peer_id: str, pinned: bool) -> bool:
+        with self._lock:
+            peer = self._peers.get(peer_id)
+            if peer is None:
+                return False
+            peer.pinned = bool(pinned)
         self._emit_changed()
         self._persist_now()
         return True

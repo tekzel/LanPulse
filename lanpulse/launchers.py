@@ -113,9 +113,9 @@ def launch_files(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
         services = {str(s).lower() for s in (peer.get("services") or [])}
         if "sftp" in services or "smb" not in services:
             target = _ssh_target(peer, cfg)
-            share_url = f"sftp://{target}"
+            share_url = f"sftp://{target}/"
         else:
-            share_url = f"smb://{ip}"
+            share_url = f"smb://{ip}/"
     return _spawn([fm, share_url])
 
 
@@ -124,7 +124,32 @@ def _remmina_search_dirs() -> list[Path]:
     return [
         data_home / "remmina",
         Path(os.path.expanduser("~/.var/app/org.remmina.Remmina/data/remmina")),
+        Path(os.path.expanduser("~/snap/remmina/current/.local/share/remmina")),
+        Path(os.path.expanduser("~/snap/remmina/common/.local/share/remmina")),
+        Path(os.path.expanduser("~/.remmina")),
     ]
+
+
+def _normalize_remmina_server(server_val: str, proto_up: str) -> str:
+    s = (server_val or "").strip().lower()
+    for scheme in ("rdp://", "vnc://"):
+        if s.startswith(scheme):
+            s = s[len(scheme) :]
+            break
+    if "/" in s:
+        s = s.split("/", 1)[0]
+    default_port = "3389" if proto_up == "RDP" else "5900" if proto_up == "VNC" else ""
+    if s.startswith("["):
+        end = s.find("]")
+        if end != -1:
+            host = s[1:end]
+            rest = s[end + 1 :]
+            if rest == "" or (default_port and rest == f":{default_port}"):
+                return host.rstrip(".")
+            return s.rstrip(".")
+    if default_port and s.endswith(f":{default_port}") and s.count(":") == 1:
+        s = s[: -(len(default_port) + 1)]
+    return s.rstrip(".")
 
 
 def _find_saved_remmina_profile(
@@ -132,24 +157,55 @@ def _find_saved_remmina_profile(
     name: str = "",
     protocol: str = "RDP",
     search_dirs: Optional[list[Path]] = None,
+    *,
+    peer: Optional[dict[str, Any]] = None,
 ) -> Optional[Path]:
-    """Return the first saved Remmina profile matching IP/name and protocol."""
-    ip_low = ip.strip().lower()
-    name_low = name.strip().lower()
+    """Return the best matching saved Remmina profile by IP, hostname/.local, or profile name."""
     proto_up = protocol.strip().upper()
-    accepted_servers = {ip_low}
-    if proto_up == "RDP":
-        accepted_servers.add(f"{ip_low}:3389")
+    candidate_ips: set[str] = set()
+    if ip and ip.strip():
+        candidate_ips.add(ip.strip().lower().rstrip("."))
+    if peer:
+        for alt_ip in peer.get("alt_ips") or []:
+            if isinstance(alt_ip, str) and alt_ip.strip():
+                candidate_ips.add(alt_ip.strip().lower().rstrip("."))
+
+    raw_hosts: list[str] = []
+    if name and name.strip():
+        raw_hosts.append(name.strip())
+    if peer:
+        for key in ("name", "display_name", "alias", "mdns_name", "netbios_name"):
+            val = peer.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_hosts.append(val.strip())
+
+    candidate_hosts: set[str] = set()
+    short_names: set[str] = set()
+    for rh in raw_hosts:
+        h = rh.lower().rstrip(".")
+        if not h or h in candidate_ips:
+            continue
+        candidate_hosts.add(h)
+        base = h[:-6] if h.endswith(".local") else h
+        if base and base not in candidate_ips:
+            candidate_hosts.add(base)
+            candidate_hosts.add(f"{base}.local")
+            short_names.add(base)
+
+    ip_match: Optional[Path] = None
+    host_match: Optional[Path] = None
+    name_match: Optional[Path] = None
 
     for directory in search_dirs if search_dirs is not None else _remmina_search_dirs():
         if not directory.is_dir():
             continue
-        for path in sorted(directory.glob("*.remmina")):
+        for path in sorted(directory.rglob("*.remmina")):
             if path.name.startswith("lanpulse_"):
                 continue
-            parser = configparser.ConfigParser(interpolation=None)
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
             try:
-                parser.read(path, encoding="utf-8")
+                text = path.read_text(encoding="utf-8", errors="replace")
+                parser.read_string(text)
             except (configparser.Error, OSError):
                 continue
             if not parser.has_section("remmina"):
@@ -157,12 +213,21 @@ def _find_saved_remmina_profile(
             sec = parser["remmina"]
             if sec.get("protocol", "").strip().upper() != proto_up:
                 continue
-            server_val = sec.get("server", "").strip().lower()
-            if server_val in accepted_servers:
-                return path
-            if name_low and server_val == name_low:
-                return path
-    return None
+            server_host = _normalize_remmina_server(sec.get("server", ""), proto_up)
+            if server_host in candidate_ips and ip_match is None:
+                ip_match = path
+            elif server_host in candidate_hosts and host_match is None:
+                host_match = path
+            elif short_names and name_match is None:
+                profile_name = sec.get("name", "").strip().lower()
+                if any(
+                    profile_name == sn
+                    or profile_name.startswith(f"{sn} ")
+                    or profile_name.startswith(f"{sn}-")
+                    for sn in short_names
+                ):
+                    name_match = path
+    return ip_match or host_match or name_match
 
 
 def _cleanup_legacy_remmina_cache() -> None:
@@ -180,13 +245,11 @@ def _cleanup_legacy_remmina_cache() -> None:
             pass
 
 
-def _write_generated_remmina_profile(
+def _generated_remmina_profile_path(
     peer: dict[str, Any],
-    cfg: AppConfig,
     is_flatpak: bool = False,
     profile_dir: Optional[Path] = None,
 ) -> Path:
-    """Write a complete minimal .remmina RDP profile in Remmina's readable directory."""
     if profile_dir is not None:
         base_dir = profile_dir
     elif is_flatpak:
@@ -194,15 +257,27 @@ def _write_generated_remmina_profile(
     else:
         data_home = Path(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"))
         base_dir = data_home / "remmina"
-    base_dir.mkdir(parents=True, exist_ok=True)
     raw_id = str(peer.get("id") or peer.get("ip") or "host")
     safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw_id)
-    profile_path = base_dir / f"lanpulse_{safe_id}.remmina"
+    return base_dir / f"lanpulse_{safe_id}.remmina"
+
+
+def _write_generated_remmina_profile(
+    peer: dict[str, Any],
+    cfg: AppConfig,
+    is_flatpak: bool = False,
+    profile_dir: Optional[Path] = None,
+) -> Path:
+    """Write a complete minimal .remmina RDP profile in Remmina's readable directory."""
+    profile_path = _generated_remmina_profile_path(
+        peer, is_flatpak=is_flatpak, profile_dir=profile_dir
+    )
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
 
     display_name = str(peer.get("display_name") or peer.get("name") or peer.get("ip") or "RDP Host")
     ip = str(peer.get("ip") or "")
     username = str(peer.get("ssh_user") or cfg.default_ssh_user or "").strip()
-    colordepth = int(cfg.remmina_colordepth or 32)
+    colordepth = int(cfg.remmina_colordepth or 63)
 
     content = (
         "[remmina]\n"
@@ -212,12 +287,13 @@ def _write_generated_remmina_profile(
         f"username={username}\n"
         "domain=\n"
         "password=\n"
+        "security=\n"
         f"colordepth={colordepth}\n"
         "resolution_mode=2\n"
         "window_width=1280\n"
         "window_height=800\n"
         "window_maximize=0\n"
-        "quality=2\n"
+        "quality=9\n"
         "viewmode=1\n"
         "scale=1\n"
         "smart_sizing=1\n"
@@ -247,12 +323,16 @@ def launch_rdp(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     if is_flatpak or base == "remmina":
         _cleanup_legacy_remmina_cache()
         host_name = str(peer.get("name") or "")
-        saved = _find_saved_remmina_profile(ip, host_name, protocol="RDP")
-        profile = (
-            saved
-            if saved is not None
-            else _write_generated_remmina_profile(peer, cfg, is_flatpak=is_flatpak)
-        )
+        saved = _find_saved_remmina_profile(ip, host_name, protocol="RDP", peer=peer)
+        if saved is not None:
+            stale_gen = _generated_remmina_profile_path(peer, is_flatpak=is_flatpak)
+            try:
+                stale_gen.unlink(missing_ok=True)
+            except OSError:
+                pass
+            profile = saved
+        else:
+            profile = _write_generated_remmina_profile(peer, cfg, is_flatpak=is_flatpak)
         if is_flatpak:
             return _spawn(["flatpak", "run", "org.remmina.Remmina", "-c", str(profile)])
         return _spawn([client, "-c", str(profile)])
@@ -267,11 +347,16 @@ def launch_vnc(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     if not client:
         return False, "no supported RDP/VNC client found"
     url = f"vnc://{ip}"
-    if client == "flatpak:org.remmina.Remmina":
-        return _spawn(["flatpak", "run", "org.remmina.Remmina", "-c", url])
+    is_flatpak = client == "flatpak:org.remmina.Remmina"
     base = client.split()[0].rsplit("/", 1)[-1]
-    if base == "remmina":
-        return _spawn([client, "-c", url])
+    if is_flatpak or base == "remmina":
+        saved = _find_saved_remmina_profile(
+            ip, str(peer.get("name") or ""), protocol="VNC", peer=peer
+        )
+        target = str(saved) if saved is not None else url
+        if is_flatpak:
+            return _spawn(["flatpak", "run", "org.remmina.Remmina", "-c", target])
+        return _spawn([client, "-c", target])
     return _spawn([client, url])
 
 

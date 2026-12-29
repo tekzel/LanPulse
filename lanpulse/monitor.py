@@ -232,6 +232,7 @@ class LanPulseMonitor:
         self._lock = threading.RLock()
         self._sweep_lock = threading.Lock()
         self._last_subnet_sweep = 0.0
+        self._session_identified: set[str] = set()
         self._peers: dict[str, PeerRecord] = {}
         self._stop_event = threading.Event()
         self._udp_sock: Optional[socket.socket] = None
@@ -1032,15 +1033,28 @@ class LanPulseMonitor:
                     known_ips.add(ip)
                     imported_ids.append(pid)
 
+                to_identify: list[str] = list(imported_ids)
+                if sweep_subnet:
+                    for p in self._peers.values():
+                        if (
+                            not p.managed
+                            and not p.hidden
+                            and p.state == "awake"
+                            and p.ip
+                            and p.id not in self._session_identified
+                            and p.id not in to_identify
+                        ):
+                            to_identify.append(p.id)
+
             self._flush_transitions()
             if imported_ids or changed_existing:
                 self._emit_changed()
                 self._persist_now()
-            if imported_ids:
-                # Best-effort non-root identification for newly imported devices
+            if to_identify:
+                # Best-effort non-root identification for new/unrefreshed awake devices
                 gw = get_default_gateway()
-                with ThreadPoolExecutor(max_workers=min(8, len(imported_ids))) as pool:
-                    list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), imported_ids))
+                with ThreadPoolExecutor(max_workers=min(8, len(to_identify))) as pool:
+                    list(pool.map(lambda pid: self.identify_peer(pid, gateway_ip=gw), to_identify))
             return {
                 "ok": True,
                 "imported_arp": len(imported_ids),
@@ -1103,6 +1117,7 @@ class LanPulseMonitor:
             if peer is None:
                 return {"ok": False, "error": "peer removed"}
             self._apply_identification(peer, result)
+            self._session_identified.add(peer_id)
             self._deduplicate_peers_locked()
             still = self._peers.get(peer_id)
             peer_dict = still.to_dict(now=self._clock()) if still is not None else None

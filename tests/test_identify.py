@@ -4,6 +4,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from lanpulse.config import AppConfig, PeerStore
 from lanpulse.identify import (
@@ -12,7 +13,9 @@ from lanpulse.identify import (
     extract_http_title,
     is_randomized_mac,
     lookup_mac_vendor,
+    parse_http_response,
     parse_netbios_response,
+    probe_ports_and_banners,
 )
 from lanpulse.monitor import LanPulseMonitor
 
@@ -243,6 +246,64 @@ class TestIdentify(unittest.TestCase):
             fallback = mon.get_peer("ip-10-0-0-120")
             self.assertIsNotNone(fallback)
             self.assertEqual(fallback["state"], "awake")
+
+    def test_parse_http_response_filters_403_404_401_and_accepts_200_302(self) -> None:
+        r403 = parse_http_response(
+            "HTTP/1.1 403 Forbidden\r\nServer: Apache\r\n\r\n<html><title>403 Forbidden</title></html>"
+        )
+        self.assertEqual(r403["status"], 403)
+        self.assertFalse(r403["is_valid_web"])
+        self.assertEqual(r403["http_title"], "")
+
+        r404 = parse_http_response("HTTP/1.1 404 Not Found\r\n\r\n")
+        self.assertFalse(r404["is_valid_web"])
+
+        r401 = parse_http_response("HTTP/1.1 401 Unauthorized\r\n\r\n<title>401 Unauthorized</title>")
+        self.assertFalse(r401["is_valid_web"])
+
+        r200_err_title = parse_http_response("HTTP/1.1 200 OK\r\n\r\n<html><title>Access Denied</title></html>")
+        self.assertFalse(r200_err_title["is_valid_web"])
+
+        r200_empty = parse_http_response("HTTP/1.1 200 OK\r\n\r\n   ")
+        self.assertFalse(r200_empty["is_valid_web"])
+
+        r200_ok = parse_http_response(
+            "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n<html><title>Home NAS</title></html>"
+        )
+        self.assertTrue(r200_ok["is_valid_web"])
+        self.assertEqual(r200_ok["http_title"], "Home NAS")
+        self.assertEqual(r200_ok["http_server"], "nginx")
+
+        r302 = parse_http_response("HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n")
+        self.assertTrue(r302["is_valid_web"])
+        self.assertEqual(r302["location"], "/login")
+
+    def test_probe_ports_skips_403_port80_and_picks_8080_or_suppresses_when_all_404(self) -> None:
+        def fake_nas(ip, port, timeout):
+            if port == 80:
+                return port, True, {"http_server": "Apache"}
+            if port == 8080:
+                return port, True, {"web_valid": "1"}
+            if port == 443:
+                return port, True, {"web_valid": "1"}
+            if port == 5000:
+                return port, True, {}
+            return port, False, {}
+
+        with mock.patch("lanpulse.identify._probe_single_port", side_effect=fake_nas):
+            info = probe_ports_and_banners("10.0.0.101")
+            self.assertEqual(info["web_url"], "http://10.0.0.101:8080")
+            self.assertEqual(info["open_ports"], [80, 443, 5000, 8080])
+
+        def fake_cast(ip, port, timeout):
+            if port in (8008, 8443):
+                return port, True, {}
+            return port, False, {}
+
+        with mock.patch("lanpulse.identify._probe_single_port", side_effect=fake_cast):
+            info = probe_ports_and_banners("10.0.0.116")
+            self.assertEqual(info["web_url"], "")
+            self.assertEqual(info["open_ports"], [8008, 8443])
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Optional
+import urllib.parse
 
 from lanpulse.protocol import normalize_mac
 
@@ -75,21 +76,28 @@ DEFAULT_PROBE_PORTS = (
     548,    # AFP (macOS)
     554,    # RTSP (Camera)
     631,    # IPP (Printer)
-    3389,   # RDP (Windows/xrdp)
+    3389,   # RDP (Windows/xrdp/krdp)
     5000,   # Synology / Flask / UPnP
+    5001,   # Synology HTTPS / alt admin
     5900,   # VNC
+    8000,   # HTTP alt / admin
+    8006,   # Proxmox VE
     8008,   # Google Cast / Chromecast
     8080,   # HTTP alt / QNAP
     8443,   # HTTPS alt
+    9000,   # Portainer / admin HTTP
+    9090,   # Cockpit / Prometheus / admin HTTP
     9100,   # Raw JetDirect printer
     62078,  # Apple iOS lockdownd
 )
 
-_HTTP_PORTS = (80, 443, 8080, 5000, 8443)
-_HTTPS_PORTS = (443, 8443)
+_HTTP_PORTS = (80, 443, 8080, 8443, 5000, 5001, 8000, 8006, 9000, 9090)
+_HTTPS_PORTS = (443, 5001, 8006, 8443)
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _SERVER_RE = re.compile(r"^Server:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_STATUS_RE = re.compile(r"^HTTP/\d(?:\.\d)?\s+(\d{3})\b", re.IGNORECASE)
+_LOCATION_RE = re.compile(r"^Location:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _OUI_HEX_RE = re.compile(r"^([0-9A-Fa-f]{2})[-:]([0-9A-Fa-f]{2})[-:]([0-9A-Fa-f]{2})\s+\(hex\)\s+(.+)$")
 _NMAP_OUI_RE = re.compile(r"^([0-9A-Fa-f]{6})\s+(.+)$")
 
@@ -320,6 +328,21 @@ _GENERIC_HTTP_TITLES = {
     "error",
 }
 
+_ERROR_HTTP_TITLES = {
+    "400 bad request",
+    "401 unauthorized",
+    "403 forbidden",
+    "404 not found",
+    "405 method not allowed",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "forbidden",
+    "not found",
+    "access denied",
+    "error",
+}
+
 
 def extract_http_title(body: str) -> str:
     m = _TITLE_RE.search(body or "")
@@ -329,6 +352,108 @@ def extract_http_title(body: str) -> str:
     if raw.lower() in _GENERIC_HTTP_TITLES:
         return ""
     return raw[:100]
+
+
+def parse_http_response(raw: str) -> dict[str, Any]:
+    """Parse raw HTTP response text and validate whether it represents a usable web UI."""
+    head, _, body = (raw or "").partition("\r\n\r\n")
+    if not head:
+        head, _, body = (raw or "").partition("\n\n")
+    first_line = head.splitlines()[0].strip() if head else ""
+    sm_status = _STATUS_RE.match(first_line)
+    status = int(sm_status.group(1)) if sm_status else 0
+
+    sm_server = _SERVER_RE.search(head)
+    http_server = sm_server.group(1).strip()[:80] if sm_server else ""
+    lm = _LOCATION_RE.search(head)
+    location = lm.group(1).strip() if lm else ""
+
+    raw_title_match = _TITLE_RE.search(body or "")
+    raw_title_low = (
+        re.sub(r"\s+", " ", html_lib.unescape(raw_title_match.group(1))).strip().lower()
+        if raw_title_match
+        else ""
+    )
+    http_title = extract_http_title(body)
+
+    if status < 200 or status >= 400:
+        is_valid_web = False
+    elif 200 <= status < 300:
+        is_valid_web = bool(body.strip()) and raw_title_low not in _ERROR_HTTP_TITLES
+    else:
+        is_valid_web = bool(location)
+
+    return {
+        "status": status,
+        "http_server": http_server,
+        "http_title": http_title,
+        "location": location,
+        "is_valid_web": is_valid_web,
+    }
+
+
+def _read_http_socket(sock: socket.socket, max_bytes: int = 16384) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    while total < max_bytes:
+        try:
+            chunk = sock.recv(min(4096, max_bytes - total))
+        except OSError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks).decode("utf-8", errors="ignore")
+
+
+def _fetch_http_once(
+    ip: str,
+    port: int,
+    use_https: bool,
+    path: str,
+    timeout: float,
+    existing_sock: Optional[socket.socket] = None,
+) -> dict[str, Any]:
+    raw_sock = existing_sock
+    conn: Optional[socket.socket] = None
+    try:
+        if raw_sock is None:
+            raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw_sock.settimeout(timeout)
+            raw_sock.connect((ip, port))
+        if use_https:
+            ctx = ssl._create_unverified_context()
+            conn = ctx.wrap_socket(raw_sock, server_hostname=ip)
+            raw_sock = None
+        else:
+            conn = raw_sock
+            raw_sock = None
+        conn.settimeout(max(timeout, 0.8))
+        host_hdr = ip if port in (80, 443) else f"{ip}:{port}"
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host_hdr}\r\n"
+            "User-Agent: LanPulse/0.4\r\n"
+            "Connection: close\r\n\r\n"
+        )
+        conn.sendall(req.encode("ascii"))
+        return parse_http_response(_read_http_socket(conn))
+    except (OSError, ssl.SSLError):
+        return {
+            "status": 0,
+            "http_server": "",
+            "http_title": "",
+            "location": "",
+            "is_valid_web": False,
+        }
+    finally:
+        for s in (conn, raw_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 def _probe_single_port(ip: str, port: int, timeout: float) -> tuple[int, bool, dict[str, str]]:
@@ -345,28 +470,35 @@ def _probe_single_port(ip: str, port: int, timeout: float) -> tuple[int, bool, d
             except OSError:
                 pass
         elif port in _HTTP_PORTS:
-            try:
-                if port in _HTTPS_PORTS:
-                    ctx = ssl._create_unverified_context()
-                    wrapped = ctx.wrap_socket(sock, server_hostname=ip)
-                    req = f"GET / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: LanPulse/0.3\r\n\r\n"
-                    wrapped.sendall(req.encode("ascii"))
-                    data = wrapped.recv(8192).decode("utf-8", errors="ignore")
-                    wrapped.close()
-                    sock = None  # type: ignore[assignment]
-                else:
-                    req = f"GET / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: LanPulse/0.3\r\n\r\n"
-                    sock.sendall(req.encode("ascii"))
-                    data = sock.recv(8192).decode("utf-8", errors="ignore")
-                head, _, body = data.partition("\r\n\r\n")
-                sm = _SERVER_RE.search(head)
-                if sm:
-                    info["http_server"] = sm.group(1).strip()[:80]
-                title = extract_http_title(body)
-                if title:
-                    info["http_title"] = title
-            except (OSError, ssl.SSLError):
-                pass
+            use_https = port in _HTTPS_PORTS
+            parsed = _fetch_http_once(ip, port, use_https, "/", timeout, existing_sock=sock)
+            sock = None  # ownership transferred to _fetch_http_once
+
+            if 300 <= int(parsed["status"]) < 400 and parsed["location"]:
+                scheme = "https" if use_https else "http"
+                base_url = f"{scheme}://{ip}:{port}/"
+                target_url = urllib.parse.urljoin(base_url, parsed["location"])
+                parts = urllib.parse.urlsplit(target_url)
+                if parts.scheme in ("http", "https") and parts.hostname == ip:
+                    red_https = parts.scheme == "https"
+                    red_port = parts.port or (443 if red_https else 80)
+                    red_path = parts.path or "/"
+                    if parts.query:
+                        red_path = f"{red_path}?{parts.query}"
+                    red_parsed = _fetch_http_once(ip, red_port, red_https, red_path, timeout)
+                    if red_parsed["status"] > 0:
+                        if red_parsed["http_server"] and not parsed["http_server"]:
+                            parsed["http_server"] = red_parsed["http_server"]
+                        if red_parsed["http_title"]:
+                            parsed["http_title"] = red_parsed["http_title"]
+                        parsed["is_valid_web"] = bool(red_parsed["is_valid_web"])
+
+            if parsed["http_server"]:
+                info["http_server"] = parsed["http_server"]
+            if parsed["http_title"]:
+                info["http_title"] = parsed["http_title"]
+            if parsed["is_valid_web"]:
+                info["web_valid"] = "1"
         return port, True, info
     except OSError:
         return port, False, {}
@@ -400,7 +532,7 @@ def probe_ports_and_banners(
             "web_url": "",
         }
 
-    with ThreadPoolExecutor(max_workers=min(12, len(ports))) as pool:
+    with ThreadPoolExecutor(max_workers=min(20, len(ports))) as pool:
         results = list(pool.map(lambda p: _probe_single_port(ip, p, timeout), ports))
 
     for port, is_open, meta in results:
@@ -409,16 +541,16 @@ def probe_ports_and_banners(
         open_ports.append(port)
         if meta.get("ssh_banner") and not ssh_banner:
             ssh_banner = meta["ssh_banner"]
-        if port in _HTTP_PORTS:
+        if port in _HTTP_PORTS and meta.get("web_valid") == "1":
             scheme = "https" if port in _HTTPS_PORTS else "http"
             default_p = (port == 80 and scheme == "http") or (port == 443 and scheme == "https")
             url = f"{scheme}://{ip}" if default_p else f"{scheme}://{ip}:{port}"
             web_candidates.append((port, url, meta.get("http_title", ""), meta.get("http_server", "")))
 
     open_ports.sort()
-    # Pick best web candidate (prefer one that returned a title, then standard ports)
-    pref = {80: 1, 443: 2, 8080: 3, 5000: 4, 8443: 5}
-    web_candidates.sort(key=lambda item: (0 if item[2] else 1, pref.get(item[0], 9)))
+    # Pick best validated web candidate (prefer one with a title, then standard/admin ports)
+    pref = {80: 1, 8080: 2, 443: 3, 8443: 4, 5000: 5, 5001: 6, 8000: 7, 8006: 8, 9000: 9, 9090: 10}
+    web_candidates.sort(key=lambda item: (0 if item[2] else 1, pref.get(item[0], 99)))
     if web_candidates:
         _, web_url, http_title, http_server = web_candidates[0]
         if not http_server:

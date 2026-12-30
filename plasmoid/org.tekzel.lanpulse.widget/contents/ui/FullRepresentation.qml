@@ -232,7 +232,7 @@ PlasmaExtras.Representation {
             PlasmaExtras.Heading {
                 Layout.fillWidth: true
                 level: 3
-                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.1")
+                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.5")
             }
 
             PlasmaComponents.ToolButton {

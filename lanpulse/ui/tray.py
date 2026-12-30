@@ -220,7 +220,12 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
         if state == "sleeping_soon":
             rem = max(0, int(round(float(peer.get("countdown_until") or 0) - time.time())))
             st_label = f"Sleeping in {rem}s"
-        sub = self.menu.addMenu(f"{name}  [{st_label}]")
+        flags = ""
+        if int(peer.get("updates_available") or 0) > 0:
+            flags += "  [UPD]"
+        if bool(peer.get("reboot_required", False)):
+            flags += "  [RBT]"
+        sub = self.menu.addMenu(f"{name}  [{st_label}]{flags}")
 
         can_control = bool(peer.get("managed") and peer.get("paired"))
         if state == "sleeping_soon":

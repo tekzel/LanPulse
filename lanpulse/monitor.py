@@ -39,6 +39,7 @@ from lanpulse.protocol import (
     send_wol,
     verify_signature,
 )
+from lanpulse.updates import get_pending_updates_cached
 
 log = logging.getLogger("lanpulse.monitor")
 
@@ -133,6 +134,9 @@ class PeerRecord:
     web_url: str = ""
     randomized_mac: bool = False
     identified_at: float = 0.0
+    updates_available: int = 0
+    updates_summary: str = ""
+    reboot_required: bool = False
 
     @property
     def display_name(self) -> str:
@@ -187,6 +191,9 @@ class PeerRecord:
             "web_url": self.web_url,
             "randomized_mac": self.randomized_mac,
             "identified_at": self.identified_at,
+            "updates_available": self.updates_available,
+            "updates_summary": self.updates_summary,
+            "reboot_required": self.reboot_required,
         }
 
     @classmethod
@@ -229,6 +236,9 @@ class PeerRecord:
             web_url=str(raw.get("web_url") or ""),
             randomized_mac=bool(raw.get("randomized_mac", False)),
             identified_at=float(raw.get("identified_at") or 0.0),
+            updates_available=max(0, int(raw.get("updates_available") or 0)),
+            updates_summary=str(raw.get("updates_summary") or ""),
+            reboot_required=bool(raw.get("reboot_required", False)),
         )
 
 
@@ -512,6 +522,9 @@ class LanPulseMonitor:
                     state_changed_at=now,
                     last_seen=now,
                     is_self=True,
+                    updates_available=max(0, int(info.get("updates_available") or 0)),
+                    updates_summary=str(info.get("updates_summary") or ""),
+                    reboot_required=bool(info.get("reboot_required", False)),
                 )
                 self._peers[self.self_id] = existing
             else:
@@ -521,6 +534,9 @@ class LanPulseMonitor:
                 existing.os_name = str(info["os"])
                 existing.services = list(info["services"])
                 existing.wol_enabled = bool(info["wol_enabled"])
+                existing.updates_available = max(0, int(info.get("updates_available") or 0))
+                existing.updates_summary = str(info.get("updates_summary") or "")
+                existing.reboot_required = bool(info.get("reboot_required", False))
                 existing.is_self = True
                 if existing.state not in ("sleeping_soon", "asleep", "rebooting", "off"):
                     existing.state = "awake"
@@ -677,6 +693,19 @@ class LanPulseMonitor:
                 peer.services = [str(s) for s in msg["services"]]
             peer.wol_enabled = bool(msg.get("wol_enabled", peer.wol_enabled))
             peer.agent_port = int(msg.get("agent_port") or peer.agent_port)
+            if "updates_available" in msg or "reboot_required" in msg:
+                new_upd = max(0, int(msg.get("updates_available") or 0))
+                new_sum = str(msg.get("updates_summary") or "")
+                new_rbt = bool(msg.get("reboot_required", False))
+                if (peer.updates_available, peer.updates_summary, peer.reboot_required) != (
+                    new_upd,
+                    new_sum,
+                    new_rbt,
+                ):
+                    peer.updates_available = new_upd
+                    peer.updates_summary = new_sum
+                    peer.reboot_required = new_rbt
+                    changed = True
             if sig_valid:
                 peer.paired = True
             elif not secret:
@@ -747,6 +776,17 @@ class LanPulseMonitor:
             for peer in list(self._peers.values()):
                 if peer.is_self:
                     # Keep local info fresh
+                    upd = get_pending_updates_cached()
+                    if (peer.updates_available, peer.updates_summary, peer.reboot_required) != (
+                        upd.updates_available,
+                        upd.updates_summary,
+                        upd.reboot_required,
+                    ):
+                        peer.updates_available = upd.updates_available
+                        peer.updates_summary = upd.updates_summary
+                        peer.reboot_required = upd.reboot_required
+                        self._dirty_persist = True
+                        changed = True
                     if peer.state == "sleeping_soon" and now > peer.countdown_until + SLEEP_GRACE_SEC:
                         peer.countdown_until = 0.0
                         peer.requester = ""
@@ -1068,6 +1108,9 @@ class LanPulseMonitor:
                         if isinstance(refreshed_info.get("services"), list):
                             me.services = list(refreshed_info["services"])
                         me.wol_enabled = bool(refreshed_info.get("wol_enabled", me.wol_enabled))
+                        me.updates_available = max(0, int(refreshed_info.get("updates_available") or 0))
+                        me.updates_summary = str(refreshed_info.get("updates_summary") or "")
+                        me.reboot_required = bool(refreshed_info.get("reboot_required", False))
 
             responded_ips: set[str] = set()
             swept_nets: list[ipaddress.IPv4Network] = []

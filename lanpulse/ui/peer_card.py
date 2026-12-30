@@ -49,6 +49,84 @@ def format_uptime(seconds: int) -> str:
     return f"{mins}m"
 
 
+class FlagBadge(QtWidgets.QWidget):
+    """Compact left-pointing graphical flag badge (e.g. yellow UPD or amber RBT)."""
+
+    def __init__(
+        self,
+        text: str,
+        fill_hex: str,
+        border_hex: str,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._text = text
+        self._fill = QtGui.QColor(fill_hex)
+        self._border = QtGui.QColor(border_hex)
+        self._text_color = QtGui.QColor("#0f172a")
+        self._tip_width = 6.0
+
+        f = self.font()
+        f.setPointSize(7 if f.pointSize() > 0 else 7)
+        f.setBold(True)
+        self._font = f
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed
+            if hasattr(QtWidgets.QSizePolicy, "Policy")
+            else QtWidgets.QSizePolicy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed
+            if hasattr(QtWidgets.QSizePolicy, "Policy")
+            else QtWidgets.QSizePolicy.Fixed,
+        )
+        self.updateGeometry()
+
+    def sizeHint(self) -> QtCore.QSize:
+        fm = QtGui.QFontMetrics(self._font)
+        tw = fm.horizontalAdvance(self._text) if hasattr(fm, "horizontalAdvance") else fm.width(self._text)
+        return QtCore.QSize(int(self._tip_width + tw + 11), max(18, fm.height() + 4))
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        return self.sizeHint()
+
+    def paintEvent(self, _event: Any) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(
+            QtGui.QPainter.RenderHint.Antialiasing
+            if hasattr(QtGui.QPainter, "RenderHint")
+            else QtGui.QPainter.Antialiasing
+        )
+        w = float(self.width())
+        h = float(self.height())
+        if w <= 2 or h <= 2:
+            painter.end()
+            return
+        tip = self._tip_width
+        r = 3.0
+        path = QtGui.QPainterPath()
+        path.moveTo(1.0, h / 2.0)
+        path.lineTo(tip, 1.0)
+        path.lineTo(w - 1.0 - r, 1.0)
+        path.quadTo(w - 1.0, 1.0, w - 1.0, 1.0 + r)
+        path.lineTo(w - 1.0, h - 1.0 - r)
+        path.quadTo(w - 1.0, h - 1.0, w - 1.0 - r, h - 1.0)
+        path.lineTo(tip, h - 1.0)
+        path.closeSubpath()
+
+        painter.setBrush(self._fill)
+        painter.setPen(QtGui.QPen(self._border, 1.0))
+        painter.drawPath(path)
+
+        painter.setFont(self._font)
+        painter.setPen(self._text_color)
+        align_center = (
+            QtCore.Qt.AlignmentFlag.AlignCenter
+            if hasattr(QtCore.Qt, "AlignmentFlag")
+            else QtCore.Qt.AlignCenter
+        )
+        painter.drawText(QtCore.QRectF(tip, 0.0, w - tip - 1.0, h), align_center, self._text)
+        painter.end()
+
+
 class PeerCard(QtWidgets.QFrame):
     """Compact status card for a single networked computer."""
 
@@ -101,12 +179,26 @@ class PeerCard(QtWidgets.QFrame):
 
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(1)
+        name_row = QtWidgets.QHBoxLayout()
+        name_row.setContentsMargins(0, 0, 0, 0)
+        name_row.setSpacing(6)
         self.name_label = QtWidgets.QLabel()
         name_font = self.name_label.font()
         name_font.setPointSize(11)
         name_font.setBold(True)
         self.name_label.setFont(name_font)
-        title_col.addWidget(self.name_label)
+        name_row.addWidget(self.name_label)
+
+        self.upd_flag = FlagBadge("UPD", "#facc15", "#ca8a04", self)
+        self.upd_flag.setVisible(False)
+        name_row.addWidget(self.upd_flag)
+
+        self.rbt_flag = FlagBadge("RBT", "#fb923c", "#c2410c", self)
+        self.rbt_flag.setVisible(False)
+        name_row.addWidget(self.rbt_flag)
+
+        name_row.addStretch(1)
+        title_col.addLayout(name_row)
 
         self.meta_label = QtWidgets.QLabel()
         meta_font = self.meta_label.font()
@@ -244,6 +336,14 @@ class PeerCard(QtWidgets.QFrame):
         if pinned:
             badges.append("★")
         self.name_label.setText(f"{name}  ({' · '.join(badges)})" if badges else name)
+
+        upd_cnt = int(peer.get("updates_available") or 0)
+        upd_sum = str(peer.get("updates_summary") or "")
+        rbt_req = bool(peer.get("reboot_required", False))
+        self.upd_flag.setVisible(upd_cnt > 0)
+        self.upd_flag.setToolTip(upd_sum or f"{upd_cnt} pending system update(s)")
+        self.rbt_flag.setVisible(rbt_req)
+        self.rbt_flag.setToolTip("System reboot required to finish applying updates")
 
         meta_parts: list[str] = []
         if peer.get("ip"):

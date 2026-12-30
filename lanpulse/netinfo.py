@@ -11,6 +11,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Optional
 
+from lanpulse.updates import get_pending_updates_cached
+
 
 @dataclass
 class NetInterface:
@@ -376,6 +378,7 @@ def get_local_host_info(agent_port: int = 47557) -> dict[str, object]:
     if primary and primary.mac and primary.mac not in all_macs:
         all_macs.insert(0, primary.mac)
     all_ips = get_all_local_ips()
+    upd = get_pending_updates_cached()
     return {
         "id": get_machine_id(),
         "name": get_hostname(),
@@ -392,4 +395,7 @@ def get_local_host_info(agent_port: int = 47557) -> dict[str, object]:
         "services": detect_local_services(),
         "agent_port": agent_port,
         "broadcast_addrs": get_broadcast_addresses(),
+        "updates_available": upd.updates_available,
+        "updates_summary": upd.updates_summary,
+        "reboot_required": upd.reboot_required,
     }

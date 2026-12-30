@@ -31,6 +31,7 @@ from lanpulse.protocol import (
     sign_message,
     verify_message,
 )
+from lanpulse.updates import PendingUpdatesStatus, get_pending_updates_cached
 
 log = logging.getLogger("lanpulse.agent")
 
@@ -223,6 +224,9 @@ class LanPulseAgent:
             "services": info["services"],
             "state": state,
             "agent_port": self._actual_tcp_port,
+            "updates_available": int(info.get("updates_available") or 0),
+            "updates_summary": str(info.get("updates_summary") or ""),
+            "reboot_required": bool(info.get("reboot_required", False)),
         }
         if extra:
             payload.update(extra)
@@ -474,6 +478,16 @@ class LanPulseAgent:
     def _heartbeat_loop(self) -> None:
         if self.udp_port <= 0:
             return
+
+        def _on_updates_checked(status: PendingUpdatesStatus) -> None:
+            if not self._stop_event.is_set() and (
+                status.updates_available > 0 or status.reboot_required
+            ):
+                st, ex = self._current_state_and_extra()
+                self.broadcast_state("HEARTBEAT", st, repeats=1, extra=ex)
+
+        # Trigger initial non-blocking package check so updates show shortly after boot
+        get_pending_updates_cached(trigger_refresh=True, on_updated=_on_updates_checked)
         # Initial announcement immediately
         state, extra = self._current_state_and_extra()
         self.broadcast_state("HEARTBEAT", state, repeats=1, extra=extra)

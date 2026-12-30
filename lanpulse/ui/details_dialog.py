@@ -57,6 +57,8 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
         self.web_val.setWordWrap(True)
         self.ssh_val = QtWidgets.QLabel()
         self.ssh_val.setWordWrap(True)
+        self.updates_val = QtWidgets.QLabel()
+        self.updates_val.setWordWrap(True)
 
         for label, widget in (
             ("Detected name:", self.hostname_val),
@@ -70,6 +72,7 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
             ("Open ports:", self.ports_val),
             ("Web UI:", self.web_val),
             ("SSH banner:", self.ssh_val),
+            ("Pending updates:", self.updates_val),
         ):
             k = QtWidgets.QLabel(label)
             k.setStyleSheet("color: #94a3b8;")
@@ -140,6 +143,22 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
         self.web_btn.setEnabled(bool(web_url))
 
         self.ssh_val.setText(str(peer.get("ssh_banner") or "—"))
+
+        upd_cnt = int(peer.get("updates_available") or 0)
+        upd_sum = str(peer.get("updates_summary") or "")
+        rbt_req = bool(peer.get("reboot_required", False))
+        if not peer.get("managed"):
+            self.updates_val.setText("— (unmanaged)")
+            self.updates_val.setStyleSheet("color: #94a3b8;")
+        elif upd_cnt > 0:
+            self.updates_val.setText(upd_sum or f"{upd_cnt} pending system update(s)")
+            self.updates_val.setStyleSheet("color: #facc15; font-weight: bold;")
+        elif rbt_req:
+            self.updates_val.setText(upd_sum or "Reboot required to finish applying updates")
+            self.updates_val.setStyleSheet("color: #fb923c; font-weight: bold;")
+        else:
+            self.updates_val.setText("Up to date")
+            self.updates_val.setStyleSheet("color: #94a3b8;")
 
         is_pinned = bool(peer.get("pinned", False))
         self.pin_btn.setText("Unpin Device" if is_pinned else "Pin Device")

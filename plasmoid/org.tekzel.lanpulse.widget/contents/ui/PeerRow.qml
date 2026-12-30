@@ -42,6 +42,9 @@ Rectangle {
     readonly property bool showWeb: Boolean(peer.web_url) && !peer.is_self
     readonly property bool showPowerOverflow: canControl && stateKey === "awake"
     readonly property bool hasAnyAction: showSsh || showFiles || showRdp || showVnc || showWeb || showPowerOverflow
+    readonly property int updatesCount: Number(peer.updates_available || 0)
+    readonly property string updatesSummary: String(peer.updates_summary || "")
+    readonly property bool rebootRequired: Boolean(peer.reboot_required)
 
     function stateColor() {
         switch (stateKey) {
@@ -90,11 +93,42 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 0
 
-                PlasmaComponents.Label {
+                RowLayout {
+                    id: nameRow
                     Layout.fillWidth: true
-                    elide: Text.ElideRight
-                    font.bold: true
-                    text: String(peer.display_name || peer.name || peer.id)
+                    spacing: 5
+
+                    PlasmaComponents.Label {
+                        Layout.maximumWidth: Math.max(
+                            40,
+                            nameRow.width
+                                - (updFlag.visible ? updFlag.implicitWidth + 5 : 0)
+                                - (rbtFlag.visible ? rbtFlag.implicitWidth + 5 : 0)
+                        )
+                        elide: Text.ElideRight
+                        font.bold: true
+                        text: String(peer.display_name || peer.name || peer.id)
+                    }
+
+                    FlagBadge {
+                        id: updFlag
+                        visible: rowRoot.updatesCount > 0
+                        labelText: "UPD"
+                        fillColor: "#facc15"
+                        borderColor: "#ca8a04"
+                        tipText: rowRoot.updatesSummary || (rowRoot.updatesCount + " pending update(s)")
+                    }
+
+                    FlagBadge {
+                        id: rbtFlag
+                        visible: rowRoot.rebootRequired
+                        labelText: "RBT"
+                        fillColor: "#fb923c"
+                        borderColor: "#c2410c"
+                        tipText: "System reboot required to finish applying updates"
+                    }
+
+                    Item { Layout.fillWidth: true }
                 }
 
                 PlasmaComponents.Label {

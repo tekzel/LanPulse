@@ -42,6 +42,10 @@ def peers_path() -> Path:
     return data_dir() / "peers.json"
 
 
+def events_path() -> Path:
+    return data_dir() / "events.log"
+
+
 KEY_DERIVATION_SALT = b"LanPulse-Cluster-Key-v1"
 KEY_DERIVATION_ITERATIONS = 200_000
 
@@ -100,6 +104,7 @@ class AppConfig:
     confirm_reboot: bool = True
     confirm_shutdown: bool = True
     notify_enabled: bool = True
+    notify_pinned_only: bool = True
     notify_on_awake: bool = True
     notify_on_asleep: bool = True
     notify_on_off: bool = True

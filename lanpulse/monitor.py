@@ -22,6 +22,7 @@ from lanpulse import (
     WAKING_TIMEOUT_SEC,
 )
 from lanpulse.config import AppConfig, PeerStore, load_effective_secret
+from lanpulse.event_log import EventLog
 from lanpulse.identify import IdentificationResult, get_default_gateway, identify_host
 from lanpulse.netinfo import (
     get_active_local_networks,
@@ -252,6 +253,7 @@ class LanPulseMonitor:
         self,
         config: AppConfig,
         store: Optional[PeerStore] = None,
+        event_log: Optional[EventLog] = None,
         start_network: bool = True,
         client_mode: Optional[bool] = None,
         ping_fn: Callable[[str], bool] = ping_host,
@@ -266,6 +268,11 @@ class LanPulseMonitor:
         self.config = config
         self.client_mode = (config.role == "client") if client_mode is None else bool(client_mode)
         self.store = store if store is not None else PeerStore()
+        self.event_log = (
+            event_log
+            if event_log is not None
+            else EventLog(path=self.store.path.parent / "events.log")
+        )
         self._ping_fn = ping_fn
         self._wol_fn = wol_fn
         self._power_fn = power_fn
@@ -356,6 +363,7 @@ class LanPulseMonitor:
             return
         # Snapshot copy so listeners see consistent fields
         snap = PeerRecord(**asdict(peer))
+        self.event_log.record_transition(snap, old_state, new_state, timestamp=self._clock())
         for cb in list(self._on_state_transition):
             try:
                 cb(snap, old_state, new_state)

@@ -8,14 +8,24 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import urllib.request
 from typing import Callable, Optional
 
 from . import APP_ID, WIDGET_ID, __app_name__, __repo_url__, __version__
+from .config import data_dir
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REMOTE_INIT_URL = "https://raw.githubusercontent.com/tekzel/LanPulse/main/lanpulse/__init__.py"
 _VERSION_RE = re.compile(r"""__version__\s*=\s*["']([^"']+)["']""")
+PANEL_CLEANUP_MARKER = ".panel_widgets_cleaned_v1"
+_REMOVE_PANEL_WIDGETS_JS = (
+    'var ps = panels(); '
+    'for (var i = 0; i < ps.length; i++) { '
+    f'var ws = ps[i].widgets("{WIDGET_ID}"); '
+    'for (var j = 0; j < ws.length; j++) { ws[j].remove(); } '
+    '}'
+)
 
 
 @dataclass(frozen=True)
@@ -151,6 +161,93 @@ def _run_git(repo_root: str, args: list[str], timeout: int = 60) -> tuple[int, s
     return res.returncode, res.stdout.strip()
 
 
+def _find_dbus_cli() -> Optional[tuple[str, str]]:
+    """Locate a session D-Bus CLI tool suitable for calling PlasmaShell.evaluateScript."""
+    for name in ("qdbus6", "qdbus-qt6", "qdbus"):
+        path = shutil.which(name)
+        if path:
+            return "qdbus", path
+    gdbus = shutil.which("gdbus")
+    if gdbus:
+        return "gdbus", gdbus
+    return None
+
+
+def cleanup_panel_widgets_once(
+    *,
+    data_dir_path: Optional[Path] = None,
+    wait_sec: float = 6.0,
+    force: bool = False,
+    emit: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """Remove existing LanPulse widget instances from Plasma panels once.
+
+    Targets ``panels()`` only so the Qt system tray icon and any desktop
+    wallpaper widgets are left untouched.
+    """
+    marker = (data_dir_path or data_dir()) / PANEL_CLEANUP_MARKER
+    if not force and marker.exists():
+        return False
+
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return False
+
+    found = _find_dbus_cli()
+    if found is None:
+        return False
+    kind, cli = found
+
+    if kind == "qdbus":
+        cmd = [
+            cli,
+            "org.kde.plasmashell",
+            "/PlasmaShell",
+            "org.kde.PlasmaShell.evaluateScript",
+            _REMOVE_PANEL_WIDGETS_JS,
+        ]
+    else:
+        cmd = [
+            cli,
+            "call",
+            "--session",
+            "--dest",
+            "org.kde.plasmashell",
+            "--object-path",
+            "/PlasmaShell",
+            "--method",
+            "org.kde.PlasmaShell.evaluateScript",
+            _REMOVE_PANEL_WIDGETS_JS,
+        ]
+
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    while True:
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0:
+                try:
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text("cleaned\n", encoding="utf-8")
+                except OSError:
+                    pass
+                if emit is not None:
+                    emit(f"Removed legacy {WIDGET_ID} instances from Plasma panel(s).")
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool:
     """Refresh installed Plasma widget / desktop entry and check if system agent is active."""
     root = Path(repo_root)
@@ -166,16 +263,9 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
                 timeout=10,
             )
             if check.returncode == 0:
-                emit(f"$ kpackagetool6 --type Plasma/Applet --remove {WIDGET_ID}")
-                subprocess.run(
-                    ["kpackagetool6", "--type", "Plasma/Applet", "--remove", WIDGET_ID],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                )
-                emit(f"$ kpackagetool6 --type Plasma/Applet --install {widget_dir}")
+                emit(f"$ kpackagetool6 --type Plasma/Applet --upgrade {widget_dir}")
                 up = subprocess.run(
-                    ["kpackagetool6", "--type", "Plasma/Applet", "--install", str(widget_dir)],
+                    ["kpackagetool6", "--type", "Plasma/Applet", "--upgrade", str(widget_dir)],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -183,7 +273,26 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
                 )
                 if up.stdout.strip():
                     emit(up.stdout.strip())
+                if up.returncode != 0:
+                    emit(f"$ kpackagetool6 --type Plasma/Applet --remove {WIDGET_ID}")
+                    subprocess.run(
+                        ["kpackagetool6", "--type", "Plasma/Applet", "--remove", WIDGET_ID],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                    )
+                    emit(f"$ kpackagetool6 --type Plasma/Applet --install {widget_dir}")
+                    up = subprocess.run(
+                        ["kpackagetool6", "--type", "Plasma/Applet", "--install", str(widget_dir)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=30,
+                    )
+                    if up.stdout.strip():
+                        emit(up.stdout.strip())
                 if up.returncode == 0:
+                    cleanup_panel_widgets_once(wait_sec=2.0, emit=emit)
                     reloaded = False
                     if shutil.which("systemctl"):
                         chk_ps = subprocess.run(

@@ -13,7 +13,11 @@ MouseArea {
     readonly property bool hasSleepingSoon: (plasmoidItem.summary.sleeping_soon || 0) > 0
 
     implicitWidth: row.implicitWidth + Kirigami.Units.smallSpacing * 2
-    implicitHeight: Kirigami.Units.iconSizes.smallMedium
+    implicitHeight: Math.max(row.implicitHeight, Kirigami.Units.iconSizes.smallMedium)
+    Layout.minimumWidth: implicitWidth
+    Layout.preferredWidth: implicitWidth
+    Layout.minimumHeight: implicitHeight
+    Layout.preferredHeight: implicitHeight
     hoverEnabled: true
 
     onClicked: plasmoidItem.expanded = !plasmoidItem.expanded
@@ -24,8 +28,10 @@ MouseArea {
         spacing: Kirigami.Units.smallSpacing
 
         Item {
-            width: Kirigami.Units.iconSizes.smallMedium
-            height: Kirigami.Units.iconSizes.smallMedium
+            implicitWidth: Kirigami.Units.iconSizes.smallMedium
+            implicitHeight: Kirigami.Units.iconSizes.smallMedium
+            Layout.preferredWidth: implicitWidth
+            Layout.preferredHeight: implicitHeight
 
             Kirigami.Icon {
                 anchors.fill: parent

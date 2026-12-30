@@ -176,6 +176,10 @@ if [ "$AUTOSTART" -eq 1 ]; then
     echo "  Autostart: $AUTOSTART_DIR/${APP_ID}.desktop"
 fi
 
+if [ -x "$SCRIPT_DIR/scripts/cleanup-panel-widgets.sh" ]; then
+    "$SCRIPT_DIR/scripts/cleanup-panel-widgets.sh" || true
+fi
+
 # Auto-launch (or restart if role/key changed) in current graphical session
 if [ "$NO_START" -eq 0 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
     if curl -fsS --max-time 1 http://127.0.0.1:47556/api/health >/dev/null 2>&1; then

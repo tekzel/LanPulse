@@ -68,6 +68,7 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
 
     show_dashboard_requested = Signal()
     open_settings_requested = Signal()
+    open_event_log_requested = Signal()
     scan_requested = Signal()
     check_updates_requested = Signal()
     prompt_update_requested = Signal()
@@ -139,6 +140,10 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
         act_scan = make_qaction("Scan Network", self.menu)
         act_scan.triggered.connect(self.scan_requested.emit)
         self.menu.addAction(act_scan)
+
+        act_log = make_qaction("Activity Log…", self.menu)
+        act_log.triggered.connect(self.open_event_log_requested.emit)
+        self.menu.addAction(act_log)
 
         self.menu.addSeparator()
 
@@ -275,13 +280,15 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
                     f"Remote sleep requested. Sleeping in {rem}s. Click to open and cancel.",
                     urgent=True,
                 )
-            else:
+            elif not cfg.notify_pinned_only or peer.pinned:
                 self._send_notification(
                     "LanPulse",
                     f"{peer.display_name} will sleep in {rem}s.",
                 )
             return
         if peer.is_self:
+            return
+        if cfg.notify_pinned_only and not peer.pinned:
             return
         if new_state == "awake" and cfg.notify_on_awake and old_state != "sleeping_soon":
             self._send_notification("LanPulse", f"{peer.display_name} is now Awake.")

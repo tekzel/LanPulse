@@ -8,12 +8,11 @@
         ],
         "Category": "System Information",
         "Description": "Monitor Linux LAN computers (Awake / Asleep / Off), send Wake-on-LAN, and control remote power via LanPulse",
-        "EnabledByDefault": true,
         "Icon": "network-workgroup",
         "Id": "org.tekzel.lanpulse.widget",
         "License": "GPL-3.0",
         "Name": "LanPulse",
-        "Version": "0.5.2"
+        "Version": "0.5.3"
     },
     "X-Plasma-API": "declarativeappletscript",
     "X-Plasma-API-Minimum-Version": "6.0",

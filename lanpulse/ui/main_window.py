@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -11,11 +12,17 @@ from lanpulse.launchers import launch_action
 from lanpulse.monitor import LanPulseMonitor, PeerRecord
 from lanpulse.qt_compat import QtCore, QtWidgets, Signal, Slot, exec_dialog
 from lanpulse.ui.details_dialog import DeviceDetailsDialog
+from lanpulse.ui.event_log_dialog import EventLogDialog
 from lanpulse.ui.peer_card import PeerCard
 from lanpulse.ui.settings_dialog import PeerEditDialog, SettingsDialog
 from lanpulse.ui.tray import LanPulseTray, build_tray_icon
 from lanpulse.ui.update_dialog import UpdateDialog
-from lanpulse.updater import UpdateCheckResult, UpdateInfo, check_for_update_detailed
+from lanpulse.updater import (
+    UpdateCheckResult,
+    UpdateInfo,
+    check_for_update_detailed,
+    cleanup_panel_widgets_once,
+)
 
 
 class MonitorBridge(QtCore.QObject):
@@ -140,6 +147,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_update: Optional[UpdateInfo] = None
         self._update_check_running = False
         self._before_restart_cb: Optional[Callable[[], None]] = None
+        self._event_log_dialog: Optional[EventLogDialog] = None
 
         self.setWindowTitle(f"{APP_NAME} v{VERSION} — Network Monitor & WoL")
         self.setWindowIcon(build_tray_icon())
@@ -167,6 +175,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tray = LanPulseTray(self.monitor, self)
             self.tray.show_dashboard_requested.connect(self.raise_dashboard)
             self.tray.open_settings_requested.connect(self.open_settings)
+            self.tray.open_event_log_requested.connect(self.open_event_log)
             self.tray.scan_requested.connect(self.scan_network)
             self.tray.check_updates_requested.connect(lambda: self.check_for_updates(manual=True))
             self.tray.prompt_update_requested.connect(self.open_update_dialog)
@@ -192,6 +201,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.monitor.config.check_updates_enabled and not skip_update_check:
             self._update_timer.start()
             QtCore.QTimer.singleShot(1500, lambda: self.check_for_updates(manual=False))
+
+        if enable_tray and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            QtCore.QTimer.singleShot(2500, self._schedule_panel_cleanup_once)
 
         self.refresh_peers()
 
@@ -253,6 +265,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.scan_btn = QtWidgets.QPushButton("Scan LAN")
         self.scan_btn.clicked.connect(self.scan_network)
         header.addWidget(self.scan_btn)
+
+        self.event_log_btn = QtWidgets.QPushButton("Activity Log")
+        self.event_log_btn.setToolTip("View logged peer state transitions (awake, asleep, off, offline)")
+        self.event_log_btn.clicked.connect(self.open_event_log)
+        header.addWidget(self.event_log_btn)
 
         add_btn = QtWidgets.QPushButton("+ Add Device")
         add_btn.clicked.connect(self.add_device)
@@ -485,6 +502,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_state_transition(self, peer: PeerRecord, old_s: str, new_s: str) -> None:
         if self.tray is not None:
             self.tray.notify_transition(peer, old_s, new_s)
+        if self._event_log_dialog is not None and self._event_log_dialog.isVisible():
+            self._event_log_dialog.refresh()
         if peer.is_self and new_s == "sleeping_soon":
             self.status_bar.showMessage(
                 "Remote sleep requested on this PC — click Cancel Sleep to abort!"
@@ -719,6 +738,21 @@ class MainWindow(QtWidgets.QMainWindow):
             self.monitor.config.skipped_version = self._pending_update.latest
             self.monitor.config.save()
             self.status_bar.showMessage(f"Skipped update prompt for v{self._pending_update.latest}.")
+
+    def _schedule_panel_cleanup_once(self) -> None:
+        threading.Thread(
+            target=lambda: cleanup_panel_widgets_once(wait_sec=4.0),
+            daemon=True,
+            name="lanpulse-panel-cleanup",
+        ).start()
+
+    def open_event_log(self) -> None:
+        if self._event_log_dialog is None:
+            self._event_log_dialog = EventLogDialog(self.monitor.event_log, self)
+        self._event_log_dialog.refresh()
+        self._event_log_dialog.show()
+        self._event_log_dialog.raise_()
+        self._event_log_dialog.activateWindow()
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(

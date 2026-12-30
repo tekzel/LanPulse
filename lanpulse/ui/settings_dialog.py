@@ -217,6 +217,10 @@ class SettingsDialog(QtWidgets.QDialog):
         notif_layout = QtWidgets.QVBoxLayout(notif_tab)
         self.notify_enabled_cb = QtWidgets.QCheckBox("Enable desktop notifications")
         self.notify_enabled_cb.setChecked(self._orig_config.notify_enabled)
+        self.notify_pinned_only_cb = QtWidgets.QCheckBox(
+            "Only notify for pinned computers (all state changes are still logged)"
+        )
+        self.notify_pinned_only_cb.setChecked(self._orig_config.notify_pinned_only)
         self.notify_awake_cb = QtWidgets.QCheckBox("Notify when a computer wakes up")
         self.notify_awake_cb.setChecked(self._orig_config.notify_on_awake)
         self.notify_asleep_cb = QtWidgets.QCheckBox("Notify when a computer goes to sleep")
@@ -228,14 +232,19 @@ class SettingsDialog(QtWidgets.QDialog):
         self.notify_warn_cb = QtWidgets.QCheckBox("Urgent warning on this PC when remote Sleep countdown starts")
         self.notify_warn_cb.setChecked(self._orig_config.notify_on_sleep_warning)
 
-        for w in (
-            self.notify_enabled_cb,
+        self._notify_sub_cbs = (
+            self.notify_pinned_only_cb,
             self.notify_awake_cb,
             self.notify_asleep_cb,
             self.notify_off_cb,
             self.notify_offline_cb,
             self.notify_warn_cb,
-        ):
+        )
+        self.notify_enabled_cb.toggled.connect(self._sync_notify_checkboxes)
+        self._sync_notify_checkboxes(self.notify_enabled_cb.isChecked())
+
+        notif_layout.addWidget(self.notify_enabled_cb)
+        for w in self._notify_sub_cbs:
             notif_layout.addWidget(w)
         notif_layout.addStretch(1)
         tabs.addTab(notif_tab, "Notifications")
@@ -304,6 +313,10 @@ class SettingsDialog(QtWidgets.QDialog):
         buttons.accepted.connect(self._on_save)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)
+
+    def _sync_notify_checkboxes(self, enabled: bool) -> None:
+        for cb in self._notify_sub_cbs:
+            cb.setEnabled(bool(enabled))
 
     def _toggle_password_visibility(self, checked: bool) -> None:
         self.pw_reveal_btn.setText("Hide" if checked else "Show")
@@ -384,6 +397,7 @@ class SettingsDialog(QtWidgets.QDialog):
         else:
             cfg.cluster_secret = self.secret_edit.text().strip()
         cfg.notify_enabled = self.notify_enabled_cb.isChecked()
+        cfg.notify_pinned_only = self.notify_pinned_only_cb.isChecked()
         cfg.notify_on_awake = self.notify_awake_cb.isChecked()
         cfg.notify_on_asleep = self.notify_asleep_cb.isChecked()
         cfg.notify_on_off = self.notify_off_cb.isChecked()

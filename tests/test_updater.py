@@ -12,9 +12,12 @@ from unittest import mock
 
 import lanpulse
 from lanpulse.updater import (
+    PANEL_CLEANUP_MARKER,
+    _refresh_local_installs,
     apply_self_update,
     check_for_update,
     check_for_update_detailed,
+    cleanup_panel_widgets_once,
     extract_version_from_source,
     is_newer_version,
     parse_version,
@@ -151,6 +154,96 @@ class TestUpdater(unittest.TestCase):
             self.assertIn("v0.2.0", msg)
             self.assertFalse(restart_needed)
             self.assertIn('__version__ = "0.2.0"', (clone / "lanpulse" / "__init__.py").read_text())
+
+    def test_widget_metadata_and_compact_layout(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        meta_path = repo_root / "plasmoid" / "org.tekzel.lanpulse.widget" / "metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertNotEqual(meta["KPlugin"].get("EnabledByDefault"), True)
+
+        compact_path = (
+            repo_root
+            / "plasmoid"
+            / "org.tekzel.lanpulse.widget"
+            / "contents"
+            / "ui"
+            / "CompactRepresentation.qml"
+        )
+        qml = compact_path.read_text(encoding="utf-8")
+        self.assertIn("Layout.minimumWidth", qml)
+        self.assertIn("Layout.preferredWidth", qml)
+
+    def test_refresh_local_installs_prefers_upgrade_with_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            widget_dir = root / "plasmoid" / lanpulse.WIDGET_ID
+            widget_dir.mkdir(parents=True)
+
+            # Case 1: --upgrade succeeds -> no --remove / --install
+            calls: list[list[str]] = []
+
+            def fake_run_ok(cmd, **kwargs):  # noqa: ANN001, ANN003
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("lanpulse.updater.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "kpackagetool6" else None),
+                mock.patch("lanpulse.updater.subprocess.run", side_effect=fake_run_ok),
+                mock.patch("lanpulse.updater.cleanup_panel_widgets_once") as mock_cleanup,
+            ):
+                _refresh_local_installs(str(root), lambda _m: None)
+
+            self.assertTrue(any("--upgrade" in c for c in calls))
+            self.assertFalse(any("--remove" in c for c in calls))
+            self.assertFalse(any("--install" in c for c in calls))
+            mock_cleanup.assert_called_once()
+
+            # Case 2: --upgrade fails -> falls back to --remove then --install
+            calls_fb: list[list[str]] = []
+
+            def fake_run_fallback(cmd, **kwargs):  # noqa: ANN001, ANN003
+                calls_fb.append(list(cmd))
+                rc = 1 if "--upgrade" in cmd else 0
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+
+            with (
+                mock.patch("lanpulse.updater.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "kpackagetool6" else None),
+                mock.patch("lanpulse.updater.subprocess.run", side_effect=fake_run_fallback),
+                mock.patch("lanpulse.updater.cleanup_panel_widgets_once") as mock_cleanup_fb,
+            ):
+                _refresh_local_installs(str(root), lambda _m: None)
+
+            self.assertTrue(any("--upgrade" in c for c in calls_fb))
+            self.assertTrue(any("--remove" in c for c in calls_fb))
+            self.assertTrue(any("--install" in c for c in calls_fb))
+            mock_cleanup_fb.assert_called_once()
+
+    def test_cleanup_panel_widgets_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_path = Path(tmp)
+            ran_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+                ran_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            env = {"DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"}
+            with (
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("lanpulse.updater._find_dbus_cli", return_value=("qdbus", "/usr/bin/qdbus6")),
+                mock.patch("lanpulse.updater.subprocess.run", side_effect=fake_run),
+            ):
+                first = cleanup_panel_widgets_once(data_dir_path=data_path, wait_sec=0.0)
+                second = cleanup_panel_widgets_once(data_dir_path=data_path, wait_sec=0.0)
+
+            self.assertTrue(first)
+            self.assertFalse(second)
+            self.assertEqual(len(ran_cmds), 1)
+            js_arg = ran_cmds[0][-1]
+            self.assertIn("panels()", js_arg)
+            self.assertNotIn("desktops()", js_arg)
+            self.assertIn(lanpulse.WIDGET_ID, js_arg)
+            self.assertTrue((data_path / PANEL_CLEANUP_MARKER).is_file())
 
 
 if __name__ == "__main__":

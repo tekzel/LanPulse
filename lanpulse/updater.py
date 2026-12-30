@@ -248,13 +248,18 @@ def cleanup_panel_widgets_once(
         time.sleep(0.5)
 
 
-def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool:
+def _refresh_local_installs(
+    repo_root: str,
+    emit: Callable[[str], None],
+    *,
+    plasmoid_changed: bool = True,
+) -> bool:
     """Refresh installed Plasma widget / desktop entry and check if system agent is active."""
     root = Path(repo_root)
 
-    # Refresh Plasma 6 widget if installed on this machine (e.g. Altair server role)
+    # Refresh Plasma 6 widget only when files under plasmoid/ changed
     widget_dir = root / "plasmoid" / WIDGET_ID
-    if shutil.which("kpackagetool6") and widget_dir.is_dir():
+    if plasmoid_changed and shutil.which("kpackagetool6") and widget_dir.is_dir():
         try:
             check = subprocess.run(
                 ["kpackagetool6", "--type", "Plasma/Applet", "--show", WIDGET_ID],
@@ -293,34 +298,7 @@ def _refresh_local_installs(repo_root: str, emit: Callable[[str], None]) -> bool
                         emit(up.stdout.strip())
                 if up.returncode == 0:
                     cleanup_panel_widgets_once(wait_sec=2.0, emit=emit)
-                    reloaded = False
-                    if shutil.which("systemctl"):
-                        chk_ps = subprocess.run(
-                            ["systemctl", "--user", "is-active", "--quiet", "plasma-plasmashell.service"],
-                            timeout=5,
-                        )
-                        if chk_ps.returncode == 0:
-                            emit("$ systemctl --user restart plasma-plasmashell.service")
-                            subprocess.run(
-                                ["systemctl", "--user", "restart", "plasma-plasmashell.service"],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=15,
-                            )
-                            reloaded = True
-                    if (
-                        not reloaded
-                        and shutil.which("plasmashell")
-                        and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-                    ):
-                        emit("$ plasmashell --replace &")
-                        subprocess.Popen(
-                            ["plasmashell", "--replace"],
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
+                    emit("Plasma widget upgraded (takes effect on next login or manual Plasma shell reload).")
         except (OSError, subprocess.SubprocessError) as exc:
             emit(f"[WARN] Could not upgrade Plasma widget: {exc}")
 
@@ -394,6 +372,10 @@ def apply_self_update(
             False,
         )
 
+    old_rc, old_head = _run_git(repo_root, ["rev-parse", "HEAD"])
+    if old_rc != 0:
+        old_head = ""
+
     is_shallow = os.path.isfile(os.path.join(repo_root, ".git", "shallow"))
     fetch_args = ["fetch", "origin", branch]
     if is_shallow:
@@ -418,9 +400,29 @@ def apply_self_update(
         if rc != 0:
             return False, f"git update failed: {reset_out or f'exit {rc}'}", False
 
+    new_rc, new_head = _run_git(repo_root, ["rev-parse", "HEAD"])
+    if new_rc != 0:
+        new_head = ""
+
+    plasmoid_changed = True
+    if old_head and new_head:
+        if old_head == new_head:
+            plasmoid_changed = False
+        else:
+            diff_rc, diff_out = _run_git(
+                repo_root,
+                ["diff", "--name-only", old_head, new_head, "--", "plasmoid/"],
+            )
+            if diff_rc == 0:
+                plasmoid_changed = bool(diff_out.strip())
+
     agent_restart_needed = False
     if refresh_installs:
-        agent_restart_needed = _refresh_local_installs(repo_root, _emit)
+        agent_restart_needed = _refresh_local_installs(
+            repo_root,
+            _emit,
+            plasmoid_changed=plasmoid_changed,
+        )
 
     init_path = os.path.join(repo_root, "lanpulse", "__init__.py")
     new_ver = None

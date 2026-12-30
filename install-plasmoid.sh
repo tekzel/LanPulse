@@ -24,7 +24,16 @@ if [ -x "$SCRIPT_DIR/scripts/cleanup-panel-widgets.sh" ]; then
     "$SCRIPT_DIR/scripts/cleanup-panel-widgets.sh" || true
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet plasma-plasmashell.service; then
+NVIDIA_MISMATCH=0
+if command -v nvidia-smi >/dev/null 2>&1; then
+    if ! nvidia-smi >/dev/null 2>&1; then
+        NVIDIA_MISMATCH=1
+    fi
+fi
+
+if [ "$NVIDIA_MISMATCH" -eq 1 ]; then
+    echo "Skipping Plasma shell reload: nvidia-smi reported a driver/library mismatch (reboot to activate)."
+elif command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet plasma-plasmashell.service; then
     systemctl --user restart plasma-plasmashell.service || true
     echo "Reloaded Plasma shell to activate updated widget."
 elif command -v plasmashell >/dev/null 2>&1 && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then

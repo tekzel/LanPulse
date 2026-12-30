@@ -179,24 +179,33 @@ class TestUpdater(unittest.TestCase):
             widget_dir = root / "plasmoid" / lanpulse.WIDGET_ID
             widget_dir.mkdir(parents=True)
 
-            # Case 1: --upgrade succeeds -> no --remove / --install
+            # Case 1: --upgrade succeeds -> no --remove / --install and no plasmashell restart
             calls: list[list[str]] = []
+            logs: list[str] = []
 
             def fake_run_ok(cmd, **kwargs):  # noqa: ANN001, ANN003
                 calls.append(list(cmd))
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
             with (
-                mock.patch("lanpulse.updater.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "kpackagetool6" else None),
+                mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False),
+                mock.patch(
+                    "lanpulse.updater.shutil.which",
+                    side_effect=lambda name: f"/usr/bin/{name}" if name in ("kpackagetool6", "systemctl", "plasmashell") else None,
+                ),
                 mock.patch("lanpulse.updater.subprocess.run", side_effect=fake_run_ok),
+                mock.patch("lanpulse.updater.subprocess.Popen") as mock_popen,
                 mock.patch("lanpulse.updater.cleanup_panel_widgets_once") as mock_cleanup,
             ):
-                _refresh_local_installs(str(root), lambda _m: None)
+                _refresh_local_installs(str(root), logs.append)
 
             self.assertTrue(any("--upgrade" in c for c in calls))
             self.assertFalse(any("--remove" in c for c in calls))
             self.assertFalse(any("--install" in c for c in calls))
+            self.assertFalse(any("plasma-plasmashell.service" in " ".join(c) for c in calls))
+            mock_popen.assert_not_called()
             mock_cleanup.assert_called_once()
+            self.assertTrue(any("next login or manual Plasma shell reload" in ln for ln in logs))
 
             # Case 2: --upgrade fails -> falls back to --remove then --install
             calls_fb: list[list[str]] = []
@@ -217,6 +226,23 @@ class TestUpdater(unittest.TestCase):
             self.assertTrue(any("--remove" in c for c in calls_fb))
             self.assertTrue(any("--install" in c for c in calls_fb))
             mock_cleanup_fb.assert_called_once()
+
+            # Case 3: plasmoid_changed=False -> skips kpackagetool6 completely
+            calls_skip: list[list[str]] = []
+
+            def fake_run_skip(cmd, **kwargs):  # noqa: ANN001, ANN003
+                calls_skip.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("lanpulse.updater.shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("kpackagetool6", "systemctl") else None),
+                mock.patch("lanpulse.updater.subprocess.run", side_effect=fake_run_skip),
+                mock.patch("lanpulse.updater.cleanup_panel_widgets_once") as mock_cleanup_skip,
+            ):
+                _refresh_local_installs(str(root), lambda _m: None, plasmoid_changed=False)
+
+            self.assertFalse(any("kpackagetool6" in c[0] for c in calls_skip))
+            mock_cleanup_skip.assert_not_called()
 
     def test_cleanup_panel_widgets_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

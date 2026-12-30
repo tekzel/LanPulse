@@ -12,7 +12,7 @@
         "Id": "org.tekzel.lanpulse.widget",
         "License": "GPL-3.0",
         "Name": "LanPulse",
-        "Version": "0.5.3"
+        "Version": "0.5.4"
     },
     "X-Plasma-API": "declarativeappletscript",
     "X-Plasma-API-Minimum-Version": "6.0",

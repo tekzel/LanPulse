@@ -100,6 +100,11 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
         self.hide_btn.clicked.connect(self._toggle_hidden)
         action_row.addWidget(self.hide_btn)
 
+        self.remove_btn = QtWidgets.QPushButton("Remove Device")
+        self.remove_btn.setStyleSheet("color: #f87171;")
+        self.remove_btn.clicked.connect(self._remove_device)
+        action_row.addWidget(self.remove_btn)
+
         action_row.addStretch(1)
         root.addLayout(action_row)
 
@@ -167,6 +172,7 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
         is_hidden = bool(peer.get("hidden", False))
         self.hide_btn.setText("Unhide Device" if is_hidden else "Hide Device")
         self.hide_btn.setEnabled(not peer.get("is_self", False))
+        self.remove_btn.setEnabled(not peer.get("is_self", False))
 
     def _start_rescan(self) -> None:
         self.rescan_btn.setEnabled(False)
@@ -208,6 +214,30 @@ class DeviceDetailsDialog(QtWidgets.QDialog):
                 if new_pinned
                 else "Device unpinned."
             )
+
+    def _remove_device(self) -> None:
+        if self.peer.get("is_self"):
+            return
+        name = str(self.peer.get("display_name") or self.peer.get("name") or self.peer_id)
+        yes = (
+            QtWidgets.QMessageBox.StandardButton.Yes
+            if hasattr(QtWidgets.QMessageBox, "StandardButton")
+            else QtWidgets.QMessageBox.Yes
+        )
+        no = (
+            QtWidgets.QMessageBox.StandardButton.No
+            if hasattr(QtWidgets.QMessageBox, "StandardButton")
+            else QtWidgets.QMessageBox.No
+        )
+        ans = QtWidgets.QMessageBox.question(
+            self,
+            "Remove Device",
+            f"Remove '{name}' from LanPulse?",
+            yes | no,
+            no,
+        )
+        if ans == yes and self.monitor.remove_peer(self.peer_id):
+            self.accept()
 
     def _toggle_hidden(self) -> None:
         new_hidden = not bool(self.peer.get("hidden", False))

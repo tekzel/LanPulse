@@ -7,6 +7,7 @@ from unittest import mock
 
 from lanpulse.config import AppConfig
 from lanpulse.launchers import (
+    _SSH_HOLD_SCRIPT,
     _find_saved_remmina_profile,
     _write_generated_remmina_profile,
     launch_files,
@@ -24,7 +25,9 @@ class TestLaunchers(unittest.TestCase):
         ) as spawn:
             ok, _ = launch_ssh(peer, cfg)
             self.assertTrue(ok)
-            spawn.assert_called_once_with(["konsole", "-e", "ssh", "-X", "10.0.0.193"])
+            spawn.assert_called_once_with(
+                ["konsole", "-e", "sh", "-c", _SSH_HOLD_SCRIPT, "lanpulse-ssh", "-X", "10.0.0.193"]
+            )
 
     def test_launch_ssh_custom_flags_and_user(self) -> None:
         cfg = AppConfig(default_ssh_user="michael", ssh_extra_args="-X -C")
@@ -35,7 +38,38 @@ class TestLaunchers(unittest.TestCase):
             ok, _ = launch_ssh(peer, cfg)
             self.assertTrue(ok)
             spawn.assert_called_once_with(
-                ["gnome-terminal", "--", "ssh", "-X", "-C", "michael@10.0.0.193"]
+                [
+                    "gnome-terminal",
+                    "--",
+                    "sh",
+                    "-c",
+                    _SSH_HOLD_SCRIPT,
+                    "lanpulse-ssh",
+                    "-X",
+                    "-C",
+                    "michael@10.0.0.193",
+                ]
+            )
+
+    def test_launch_ssh_xfce_terminal_uses_dash_x(self) -> None:
+        cfg = AppConfig()
+        peer = {"id": "aqua1", "name": "aqua", "ip": "192.168.86.44"}
+        with mock.patch(
+            "lanpulse.launchers.detect_terminal", return_value="xfce4-terminal"
+        ), mock.patch("lanpulse.launchers._spawn", return_value=(True, "ok")) as spawn:
+            ok, _ = launch_ssh(peer, cfg)
+            self.assertTrue(ok)
+            spawn.assert_called_once_with(
+                [
+                    "xfce4-terminal",
+                    "-x",
+                    "sh",
+                    "-c",
+                    _SSH_HOLD_SCRIPT,
+                    "lanpulse-ssh",
+                    "-X",
+                    "192.168.86.44",
+                ]
             )
 
     def test_find_and_reuse_saved_remmina_profile(self) -> None:

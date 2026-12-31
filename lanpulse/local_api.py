@@ -209,6 +209,11 @@ class LocalAPIServer:
                         self._send_json(200 if ok else 404, {"ok": ok, "pinned": pinned})
                         return
 
+                    if endpoint == "remove":
+                        ok = monitor.remove_peer(peer_id)
+                        self._send_json(200 if ok else 404, {"ok": ok})
+                        return
+
                     if endpoint == "power":
                         action = str(body.get("action") or "").lower()
                         if action not in ("suspend", "reboot", "poweroff", "cancel_power"):

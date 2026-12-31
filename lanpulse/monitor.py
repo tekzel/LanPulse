@@ -430,8 +430,45 @@ class LanPulseMonitor:
         return names
 
     def _deduplicate_peers_locked(self) -> bool:
-        """Collapse duplicate unmanaged ARP entries into managed or preferred dual-NIC peers."""
+        """Collapse duplicate unmanaged ARP and reformatted managed peers sharing a MAC."""
         removed = False
+
+        # 0. Collapse duplicate remote managed peers sharing the same physical MAC (e.g. OS reinstall)
+        managed_by_mac: dict[str, list[PeerRecord]] = {}
+        for mp in list(self._peers.values()):
+            if not mp.managed or mp.is_self:
+                continue
+            for m in {mac.lower() for mac in ([mp.mac] + list(mp.alt_macs)) if mac}:
+                managed_by_mac.setdefault(m, []).append(mp)
+
+        for group in managed_by_mac.values():
+            alive = [p for p in group if p.id in self._peers]
+            # Deduplicate peer objects in the same MAC bucket
+            uniq_by_id = {p.id: p for p in alive}
+            if len(uniq_by_id) < 2:
+                continue
+            ordered = sorted(
+                uniq_by_id.values(),
+                key=lambda p: (
+                    0 if p.is_self else 1,
+                    0 if p.state == "awake" else (1 if p.state != "offline" else 2),
+                    -float(p.last_seen or 0.0),
+                ),
+            )
+            keeper = ordered[0]
+            for dup in ordered[1:]:
+                if dup.is_self or dup.id == keeper.id or dup.id not in self._peers:
+                    continue
+                if dup.pinned and not keeper.pinned:
+                    keeper.pinned = True
+                if dup.alias and not keeper.alias:
+                    keeper.alias = dup.alias
+                self._merge_unique(keeper.alt_macs, [dup.mac.lower()] + dup.alt_macs, exclude=keeper.mac)
+                self._peers.pop(dup.id, None)
+                self._session_identified.discard(dup.id)
+                removed = True
+                self._dirty_persist = True
+
         managed_peers = [p for p in self._peers.values() if p.managed]
 
         # 1. Remove unmanaged duplicates matching any managed peer's MACs, IPs, or hostname

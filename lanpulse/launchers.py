@@ -81,6 +81,15 @@ def _ssh_target(peer: dict[str, Any], cfg: AppConfig) -> str:
     return f"{user}@{ip}" if user else ip
 
 
+_SSH_HOLD_SCRIPT = (
+    'ssh "$@"; rc=$?; '
+    'if [ "$rc" -ne 0 ]; then '
+    'printf "\\n[SSH exited with code %d — press Enter to close] " "$rc"; '
+    'read -r _; '
+    'fi'
+)
+
+
 def launch_ssh(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
     ip = str(peer.get("ip") or "")
     if not ip:
@@ -93,12 +102,15 @@ def launch_ssh(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:
         extra_args = shlex.split(cfg.ssh_extra_args or "")
     except ValueError:
         extra_args = ["-X"]
+    ssh_cmd = ["sh", "-c", _SSH_HOLD_SCRIPT, "lanpulse-ssh", *extra_args, target]
     base = term.split()[0].rsplit("/", 1)[-1]
     if base == "gnome-terminal":
-        return _spawn([term, "--", "ssh", *extra_args, target])
-    if base in ("konsole", "xfce4-terminal", "alacritty", "xterm"):
-        return _spawn([term, "-e", "ssh", *extra_args, target])
-    return _spawn([term, "-e", "ssh", *extra_args, target])
+        return _spawn([term, "--", *ssh_cmd])
+    if base == "xfce4-terminal":
+        return _spawn([term, "-x", *ssh_cmd])
+    if base in ("konsole", "alacritty", "xterm"):
+        return _spawn([term, "-e", *ssh_cmd])
+    return _spawn([term, "-e", *ssh_cmd])
 
 
 def launch_files(peer: dict[str, Any], cfg: AppConfig) -> tuple[bool, str]:

@@ -436,6 +436,38 @@ class TestMonitorStateMachine(unittest.TestCase):
         )
         self.assertEqual(mon.get_peer("altair1")["alt_ips"], [])
 
+    def test_reformatted_managed_peer_same_mac_collapses_stale_entry(self) -> None:
+        with self.mon._lock:
+            self.mon._peers["old-aqua"] = PeerRecord(
+                id="old-aqua",
+                name="mint-old",
+                ip="192.168.86.44",
+                mac="aa:bb:cc:dd:ee:44",
+                managed=True,
+                pinned=True,
+                state="offline",
+                last_seen=1000.0,
+            )
+        hb_new = sign_message(
+            {
+                "type": "HEARTBEAT",
+                "id": "new-aqua",
+                "name": "aqua",
+                "ip": "192.168.86.44",
+                "mac": "aa:bb:cc:dd:ee:44",
+                "os": "Linux Mint 27",
+                "state": "awake",
+                "ts": int(self.clock.now),
+            },
+            self.secret,
+        )
+        self.assertTrue(self.mon.handle_packet(hb_new))
+        self.assertIsNone(self.mon.get_peer("old-aqua"))
+        new_aqua = self.mon.get_peer("new-aqua")
+        self.assertIsNotNone(new_aqua)
+        self.assertEqual(new_aqua["name"], "aqua")
+        self.assertTrue(new_aqua["pinned"])
+
     def test_client_mode_tracks_only_self(self) -> None:
         client_cfg = AppConfig(role="client", cluster_secret=self.secret, sleep_delay_sec=15)
         cmon = LanPulseMonitor(

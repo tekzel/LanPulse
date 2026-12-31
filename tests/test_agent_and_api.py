@@ -196,6 +196,16 @@ class TestAgentAndLocalAPI(unittest.TestCase):
         self.assertTrue(unpin_resp["ok"])
         self.assertEqual(self.mon.get_peer(self.agent.peer_id)["device_group"], "managed")
 
+        # Removing self is refused (404); removing another peer succeeds (200)
+        code, rem_self = self._post(f"/api/peers/{self.mon.self_id}/remove", {})
+        self.assertEqual(code, 404)
+        self.assertFalse(rem_self["ok"])
+        other = self.mon.add_manual_peer("stale-box", "10.0.0.99", "aa:bb:cc:dd:ee:77")
+        code, rem_resp = self._post(f"/api/peers/{other['id']}/remove", {})
+        self.assertEqual(code, 200)
+        self.assertTrue(rem_resp["ok"])
+        self.assertIsNone(self.mon.get_peer(other["id"]))
+
     def test_logind_loop_attaches_glib_mainloop(self) -> None:
         try:
             import dbus  # noqa: F401

@@ -55,6 +55,15 @@ class TestClientServicesScript(unittest.TestCase):
         )
         self.assertEqual(dry.returncode, 0, dry.stderr)
 
+        hlp = subprocess.run(
+            ["bash", str(SETUP_SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(hlp.returncode, 0, hlp.stderr)
+        for flag in ("--rdp-user", "--rdp-password"):
+            self.assertIn(flag, hlp.stdout)
+
     def test_install_sh_help_lists_service_flags(self) -> None:
         proc = subprocess.run(
             ["bash", str(INSTALL_SCRIPT), "--help"],

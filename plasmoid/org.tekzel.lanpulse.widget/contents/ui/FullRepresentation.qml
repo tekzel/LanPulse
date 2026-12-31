@@ -232,7 +232,7 @@ PlasmaExtras.Representation {
             PlasmaExtras.Heading {
                 Layout.fillWidth: true
                 level: 3
-                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.5")
+                text: "LanPulse v" + (Plasmoid.metaData.version || "0.5.6")
             }
 
             PlasmaComponents.ToolButton {
@@ -324,8 +324,10 @@ PlasmaExtras.Representation {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                     font.pointSize: Kirigami.Theme.smallFont.pointSize
-                    text: (fullRoot.pendingAction === "reboot" ? "Reboot " : "Shut down ")
-                        + fullRoot.pendingActionPeerName + "?"
+                    text: fullRoot.pendingAction === "remove"
+                        ? "Remove " + fullRoot.pendingActionPeerName + " from LanPulse?"
+                        : (fullRoot.pendingAction === "reboot" ? "Reboot " : "Shut down ")
+                            + fullRoot.pendingActionPeerName + "?"
                 }
 
                 PlasmaComponents.Button {
@@ -338,9 +340,15 @@ PlasmaExtras.Representation {
                 }
 
                 PlasmaComponents.Button {
-                    text: fullRoot.pendingAction === "reboot" ? "Reboot" : "Shutdown"
+                    text: fullRoot.pendingAction === "remove"
+                        ? "Remove"
+                        : (fullRoot.pendingAction === "reboot" ? "Reboot" : "Shutdown")
                     onClicked: {
-                        fullRoot.plasmoidItem.powerPeer(fullRoot.pendingActionPeerId, fullRoot.pendingAction);
+                        if (fullRoot.pendingAction === "remove") {
+                            fullRoot.plasmoidItem.removePeer(fullRoot.pendingActionPeerId);
+                        } else {
+                            fullRoot.plasmoidItem.powerPeer(fullRoot.pendingActionPeerId, fullRoot.pendingAction);
+                        }
                         fullRoot.pendingAction = "";
                         fullRoot.pendingActionPeerId = "";
                         fullRoot.pendingActionPeerName = "";
@@ -461,6 +469,12 @@ PlasmaExtras.Representation {
                                 onCancelClicked: fullRoot.plasmoidItem.cancelPeerPower(delegateRoot.peerId)
                                 onLaunchClicked: function(action) { fullRoot.plasmoidItem.launchAction(delegateRoot.peerId, action); }
                                 onPinToggled: function(pinned) { fullRoot.plasmoidItem.setPeerPinned(delegateRoot.peerId, pinned); }
+                                onRemoveRequested: {
+                                    var cur = livePeer || {};
+                                    fullRoot.pendingActionPeerId = delegateRoot.peerId;
+                                    fullRoot.pendingActionPeerName = cur.display_name || cur.name || delegateRoot.peerId;
+                                    fullRoot.pendingAction = "remove";
+                                }
                                 onConfirmPowerRequested: function(action) {
                                     var cur = livePeer || {};
                                     fullRoot.pendingActionPeerId = delegateRoot.peerId;

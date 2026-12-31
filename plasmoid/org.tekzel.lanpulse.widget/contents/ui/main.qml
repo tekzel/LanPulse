@@ -133,6 +133,10 @@ PlasmoidItem {
         });
     }
 
+    function removePeer(peerId) {
+        postJson("/api/peers/" + encodeURIComponent(peerId) + "/remove", {});
+    }
+
     function triggerScan() {
         postJson("/api/discover", { sweep: true });
     }

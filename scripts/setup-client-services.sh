@@ -9,6 +9,8 @@ set -euo pipefail
 INSTALL_SSH=0
 INSTALL_SAMBA=0
 INSTALL_RDP=0
+RDP_USER_ARG=""
+RDP_PASSWORD_ARG=""
 SKIP_SERVICES=0
 CHECK_ONLY=0
 DRY_RUN=0
@@ -31,6 +33,8 @@ Options:
                            Install/enable Samba (smbd) without prompting
   --install-rdp            Install/enable RDP server without prompting
   --install-all-services   Install/enable SSH, Samba, and RDP without prompting
+  --rdp-user <USER>        Username for non-PAM KRDP servers (e.g. Plasma 6.6.x)
+  --rdp-password <PW>      Password for non-PAM KRDP servers (e.g. Plasma 6.6.x)
   --skip-services          Skip all checks and prompts and exit 0
   --check-only             Print detected service status without making changes
   --dry-run                Show commands that would run without making changes
@@ -56,6 +60,22 @@ while [ "$#" -gt 0 ]; do
             INSTALL_SSH=1
             INSTALL_SAMBA=1
             INSTALL_RDP=1
+            shift
+            ;;
+        --rdp-user)
+            RDP_USER_ARG="${2:-}"
+            shift 2
+            ;;
+        --rdp-user=*)
+            RDP_USER_ARG="${1#*=}"
+            shift
+            ;;
+        --rdp-password)
+            RDP_PASSWORD_ARG="${2:-}"
+            shift 2
+            ;;
+        --rdp-password=*)
+            RDP_PASSWORD_ARG="${1#*=}"
             shift
             ;;
         --skip-services)
@@ -365,6 +385,64 @@ setup_samba() {
     echo "  ✓ Samba (SMB) file sharing enabled (port 445)."
 }
 
+krdp_supports_pam() {
+    if [ -f /usr/share/config.kcfg/krdpserversettings.kcfg ] \
+        && grep -q "SystemUserEnabled" /usr/share/config.kcfg/krdpserversettings.kcfg 2>/dev/null; then
+        return 0
+    fi
+    if command -v krdpserver >/dev/null 2>&1 && command -v strings >/dev/null 2>&1; then
+        if strings "$(command -v krdpserver)" 2>/dev/null | grep -q "usePAMAuthentication"; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+write_krdp_auth_dropin() {
+    local rdp_user="$1"
+    local rdp_pass="$2"
+    local env_file="$TARGET_HOME/.config/krdpserver.env"
+    local dropin_dir="$TARGET_HOME/.config/systemd/user/app-org.kde.krdpserver.service.d"
+    local dropin_file="$dropin_dir/lanpulse-auth.conf"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "  [dry-run] write $env_file (0600) and $dropin_file (0600) for user $rdp_user"
+        return 0
+    fi
+
+    run_as_target_user mkdir -p "$TARGET_HOME/.config" "$dropin_dir"
+    KRDP_U="$rdp_user" KRDP_P="$rdp_pass" run_as_target_user python3 - "$env_file" <<'PYEOF'
+import os, sys, tempfile
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+def _esc(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$")
+
+content = f'KRDP_USER="{_esc(os.environ["KRDP_U"])}"\nKRDP_PASSWORD="{_esc(os.environ["KRDP_P"])}"\n'
+fd, tmp = tempfile.mkstemp(prefix=".krdpserver.env.", dir=str(env_path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, env_path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYEOF
+
+    run_as_target_user bash -c "umask 077 && cat > '$dropin_file' <<'DROPEOF'
+[Service]
+EnvironmentFile=%h/.config/krdpserver.env
+ExecStart=
+ExecStart=/usr/bin/krdpserver -u \${KRDP_USER} -p \${KRDP_PASSWORD}
+DROPEOF"
+    run_as_target_user chmod 600 "$dropin_file" "$env_file"
+}
+
 setup_rdp_krdp() {
     local status="$1"
     if [ "$status" = "missing" ]; then
@@ -375,9 +453,14 @@ setup_rdp_krdp() {
     local cert_file="$cert_dir/krdp.crt"
     local key_file="$cert_dir/krdp.key"
     local cfg_file="$TARGET_HOME/.config/krdpserverrc"
+    local dropin_file="$TARGET_HOME/.config/systemd/user/app-org.kde.krdpserver.service.d/lanpulse-auth.conf"
+    local pam_ok=0
+    if krdp_supports_pam; then
+        pam_ok=1
+    fi
 
     if [ "$DRY_RUN" -eq 1 ]; then
-        echo "  [dry-run] ensure TLS cert/key in $cert_dir and config in $cfg_file"
+        echo "  [dry-run] ensure TLS cert/key in $cert_dir and config in $cfg_file (pam_ok=$pam_ok)"
     else
         run_as_target_user mkdir -p "$cert_dir" "$TARGET_HOME/.config"
         if [ ! -f "$cert_file" ] || [ ! -f "$key_file" ]; then
@@ -391,7 +474,8 @@ setup_rdp_krdp() {
             fi
         fi
         if [ ! -f "$cfg_file" ]; then
-            run_as_target_user bash -c "umask 077 && cat > '$cfg_file' <<'CFGEOF'
+            if [ "$pam_ok" -eq 1 ]; then
+                run_as_target_user bash -c "umask 077 && cat > '$cfg_file' <<'CFGEOF'
 [General]
 Autostart=true
 Certificate=$cert_file
@@ -400,13 +484,60 @@ ExclusiveMode=true
 Quality=95
 SystemUserEnabled=true
 CFGEOF"
+            else
+                run_as_target_user bash -c "umask 077 && cat > '$cfg_file' <<'CFGEOF'
+[General]
+Autostart=true
+Certificate=$cert_file
+CertificateKey=$key_file
+ExclusiveMode=true
+Quality=95
+CFGEOF"
+            fi
+        fi
+    fi
+
+    local restarted_for_auth=0
+    if [ "$pam_ok" -eq 0 ]; then
+        local has_kcm_users=0
+        if [ -f "$cfg_file" ] && grep -qE '^Users=.+' "$cfg_file" 2>/dev/null; then
+            has_kcm_users=1
+        fi
+        if [ -n "$RDP_PASSWORD_ARG" ]; then
+            local rdp_user="${RDP_USER_ARG:-$TARGET_USER}"
+            write_krdp_auth_dropin "$rdp_user" "$RDP_PASSWORD_ARG"
+            restarted_for_auth=1
+        elif [ "$has_kcm_users" -eq 0 ] && [ ! -f "$dropin_file" ]; then
+            local rdp_user="${RDP_USER_ARG:-$TARGET_USER}"
+            if [ -r /dev/tty ] && ask_yes_no "  KRDP on this Plasma version requires an explicit RDP login password. Set an RDP password for user '$rdp_user' now?"; then
+                local pw1="" pw2=""
+                read -rs -p "  Enter KRDP password for '$rdp_user': " pw1 < /dev/tty || true
+                echo ""
+                read -rs -p "  Confirm KRDP password: " pw2 < /dev/tty || true
+                echo ""
+                if [ -n "$pw1" ] && [ "$pw1" = "$pw2" ]; then
+                    write_krdp_auth_dropin "$rdp_user" "$pw1"
+                    restarted_for_auth=1
+                else
+                    echo "  ⚠ Skipped KRDP password setup (empty or mismatched passwords)."
+                fi
+            else
+                echo "  ⚠ Note: This KRDP version does not support PAM system-user login."
+                echo "          Open System Settings -> Remote Desktop to add an RDP user & password"
+                echo "          (or run setup-client-services.sh --install-rdp interactively)."
+            fi
         fi
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
+        run_as_target_user systemctl --user daemon-reload 2>/dev/null || true
         run_as_target_user systemctl --user enable app-org.kde.krdpserver.service 2>/dev/null || true
         if pgrep -u "$TARGET_USER" -x plasmashell >/dev/null 2>&1; then
-            run_as_target_user systemctl --user start app-org.kde.krdpserver.service 2>/dev/null || true
+            if [ "$restarted_for_auth" -eq 1 ]; then
+                run_as_target_user systemctl --user restart app-org.kde.krdpserver.service 2>/dev/null || true
+            else
+                run_as_target_user systemctl --user start app-org.kde.krdpserver.service 2>/dev/null || true
+            fi
         else
             echo "  Note: KRDP is enabled and will start automatically on next Plasma 6 login"
             echo "        (also configurable in System Settings -> Remote Desktop)."
@@ -528,7 +659,20 @@ fi
 
 # RDP
 if [ "$RDP_STATUS" = "active" ]; then
-    echo "  ✓ RDP: already active (port 3389)"
+    if [ "$RDP_BACKEND" = "krdp" ] && [ "$INSTALL_RDP" -eq 1 ] && ! krdp_supports_pam; then
+        _kcfg="$TARGET_HOME/.config/krdpserverrc"
+        _kdrop="$TARGET_HOME/.config/systemd/user/app-org.kde.krdpserver.service.d/lanpulse-auth.conf"
+        if { [ -n "$RDP_PASSWORD_ARG" ]; } || {
+            [ ! -f "$_kdrop" ] && ! { [ -f "$_kcfg" ] && grep -qE '^Users=.+' "$_kcfg" 2>/dev/null; }
+        }; then
+            echo "  ⚠ KRDP is active but lacks PAM auth and has no configured RDP user."
+            setup_rdp_krdp "installed"
+        else
+            echo "  ✓ RDP: already active (port 3389)"
+        fi
+    else
+        echo "  ✓ RDP: already active (port 3389)"
+    fi
 elif [ "$INSTALL_RDP" -eq 1 ] || (
     [ "$RDP_STATUS" = "installed" ] && ask_yes_no "  RDP ($RDP_BACKEND) is installed but inactive. Enable and start RDP?"
 ) || (

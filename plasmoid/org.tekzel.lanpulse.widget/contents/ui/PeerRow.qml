@@ -15,6 +15,7 @@ Rectangle {
     signal launchClicked(string action)
     signal confirmPowerRequested(string action)
     signal pinToggled(bool pinned)
+    signal removeRequested()
 
     readonly property string stateKey: String(peer.state || "offline")
     readonly property bool isWakeable: stateKey === "asleep" || stateKey === "hibernating" || stateKey === "off" || stateKey === "offline"
@@ -153,6 +154,16 @@ Rectangle {
                 PlasmaComponents.ToolTip.text: Boolean(peer.pinned) ? "Unpin from top" : "Pin to top"
                 PlasmaComponents.ToolTip.visible: hovered
                 onClicked: rowRoot.pinToggled(!Boolean(peer.pinned))
+            }
+
+            PlasmaComponents.ToolButton {
+                visible: !peer.is_self && (rowRoot.stateKey === "offline" || rowRoot.stateKey === "off")
+                flat: true
+                icon.name: "edit-delete"
+                opacity: 0.75
+                PlasmaComponents.ToolTip.text: "Remove device from LanPulse"
+                PlasmaComponents.ToolTip.visible: hovered
+                onClicked: rowRoot.removeRequested()
             }
 
             // Primary contextual button

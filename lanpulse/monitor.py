@@ -678,6 +678,7 @@ class LanPulseMonitor:
                         dup.managed = True
                         peer = dup
                         self._peers[peer_id] = peer
+                        changed = True
                 if peer is None:
                     peer = PeerRecord(
                         id=peer_id,
@@ -698,6 +699,18 @@ class LanPulseMonitor:
                     peer.display_name,
                 )
                 return False
+
+            prev_visible = (
+                peer.managed,
+                peer.paired,
+                peer.name,
+                peer.ip,
+                peer.mac,
+                peer.os_name,
+                tuple(peer.services),
+                peer.wol_enabled,
+                peer.agent_port,
+            )
 
             # Update metadata
             peer.managed = True
@@ -748,6 +761,19 @@ class LanPulseMonitor:
             elif not secret:
                 peer.paired = False
             peer.is_self = peer.id == self.self_id
+            curr_visible = (
+                peer.managed,
+                peer.paired,
+                peer.name,
+                peer.ip,
+                peer.mac,
+                peer.os_name,
+                tuple(peer.services),
+                peer.wol_enabled,
+                peer.agent_port,
+            )
+            if curr_visible != prev_visible:
+                changed = True
             peer.last_seen = now
             peer.ping_failures = 0
 

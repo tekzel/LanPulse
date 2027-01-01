@@ -237,8 +237,29 @@ class TestUpdatesModule(unittest.TestCase):
         card = PeerCard(peer)
         card.show()
         app.processEvents()
+        self.assertFalse(card.unpd_flag.isVisible())
         self.assertFalse(card.upd_flag.isVisible())
         self.assertFalse(card.rbt_flag.isVisible())
+
+        # Unpaired managed peer shows blue UNPD flag with tooltip and paints cleanly
+        peer["managed"] = True
+        peer["paired"] = False
+        card.update_peer(peer)
+        app.processEvents()
+        self.assertTrue(card.unpd_flag.isVisible())
+        self.assertIn("pairing", card.unpd_flag.toolTip().lower())
+        self.assertFalse(card.unpd_flag.grab().isNull())
+
+        # Unmanaged peer does NOT show UNPD flag
+        peer["managed"] = False
+        peer["paired"] = False
+        card.update_peer(peer)
+        app.processEvents()
+        self.assertFalse(card.unpd_flag.isVisible())
+
+        # Restore managed + paired for UPD/RBT assertions
+        peer["managed"] = True
+        peer["paired"] = True
 
         # Both flags visible with tooltips and paint cleanly
         peer["updates_available"] = 5

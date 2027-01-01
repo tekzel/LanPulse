@@ -173,6 +173,18 @@ class TestUpdater(unittest.TestCase):
         self.assertIn("Layout.minimumWidth", qml)
         self.assertIn("Layout.preferredWidth", qml)
 
+        peer_row_path = (
+            repo_root
+            / "plasmoid"
+            / "org.tekzel.lanpulse.widget"
+            / "contents"
+            / "ui"
+            / "PeerRow.qml"
+        )
+        peer_row_qml = peer_row_path.read_text(encoding="utf-8")
+        self.assertIn('labelText: "UNPD"', peer_row_qml)
+        self.assertIn('fillColor: "#38bdf8"', peer_row_qml)
+
     def test_refresh_local_installs_prefers_upgrade_with_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

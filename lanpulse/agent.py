@@ -156,6 +156,8 @@ class LanPulseAgent:
         self._broadcast_addrs_override = broadcast_addrs
 
         self._stop_event = threading.Event()
+        self._wakeup_event = threading.Event()
+        self._reload_announce = threading.Event()
         self._nonce_cache = NonceCache()
         self._host_info = get_local_host_info(agent_port=tcp_port)
         self.peer_id = str(self._host_info["id"])
@@ -185,17 +187,21 @@ class LanPulseAgent:
     def actual_tcp_port(self) -> int:
         return self._actual_tcp_port
 
-    def reload_secret(self) -> str:
+    def reload_secret(self, announce: bool = True) -> str:
         with self._secret_lock:
             if self._secret_override is not None:
                 return self._secret
             self._secret = read_secret_file(self.secret_file)
+            secret = self._secret
             log.info(
                 "Reloaded secret from %s (%s)",
                 self.secret_file,
                 "set" if self._secret else "empty",
             )
-            return self._secret
+        if announce:
+            self._reload_announce.set()
+            self._wakeup_event.set()
+        return secret
 
     def get_secret(self) -> str:
         with self._secret_lock:
@@ -491,9 +497,21 @@ class LanPulseAgent:
         # Initial announcement immediately
         state, extra = self._current_state_and_extra()
         self.broadcast_state("HEARTBEAT", state, repeats=1, extra=extra)
-        while not self._stop_event.wait(self.heartbeat_interval):
+        while not self._stop_event.is_set():
+            self._wakeup_event.wait(self.heartbeat_interval)
+            self._wakeup_event.clear()
+            if self._stop_event.is_set():
+                break
+            repeats = 2 if self._reload_announce.is_set() else 1
+            self._reload_announce.clear()
             state, extra = self._current_state_and_extra()
-            self.broadcast_state("HEARTBEAT", state, repeats=1, extra=extra)
+            self.broadcast_state(
+                "HEARTBEAT",
+                state,
+                repeats=repeats,
+                delay_sec=0.05 if repeats > 1 else 0.04,
+                extra=extra,
+            )
 
     def _acquire_inhibitor(self, mgr: Any) -> None:
         self._release_inhibitor()
@@ -589,6 +607,8 @@ class LanPulseAgent:
 
     def start_background(self) -> None:
         self._stop_event.clear()
+        self._wakeup_event.clear()
+        self._reload_announce.clear()
         tcp_t = threading.Thread(target=self._tcp_server_loop, daemon=True, name="agent-tcp")
         udp_t = threading.Thread(target=self._udp_discover_loop, daemon=True, name="agent-udp")
         hb_t = threading.Thread(target=self._heartbeat_loop, daemon=True, name="agent-hb")
@@ -612,6 +632,7 @@ class LanPulseAgent:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wakeup_event.set()
         with self._power_lock:
             if self._pending_timer is not None:
                 self._pending_timer.cancel()

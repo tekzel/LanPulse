@@ -20,6 +20,7 @@ Rectangle {
     readonly property string stateKey: String(peer.state || "offline")
     readonly property bool isWakeable: stateKey === "asleep" || stateKey === "hibernating" || stateKey === "off" || stateKey === "offline"
     readonly property bool canControl: Boolean(peer.managed && peer.paired)
+    readonly property bool isUnpairedAgent: Boolean(peer.managed && !peer.paired)
     readonly property int countdownRem: Number(peer.countdown_remaining || 0)
 
     function hasService(svc) {
@@ -103,12 +104,23 @@ Rectangle {
                         Layout.maximumWidth: Math.max(
                             40,
                             nameRow.width
+                                - (unpdFlag.visible ? unpdFlag.implicitWidth + 5 : 0)
                                 - (updFlag.visible ? updFlag.implicitWidth + 5 : 0)
                                 - (rbtFlag.visible ? rbtFlag.implicitWidth + 5 : 0)
                         )
                         elide: Text.ElideRight
                         font.bold: true
                         text: String(peer.display_name || peer.name || peer.id)
+                    }
+
+                    FlagBadge {
+                        id: unpdFlag
+                        visible: rowRoot.isUnpairedAgent
+                        labelText: "UNPD"
+                        fillColor: "#38bdf8"
+                        borderColor: "#0284c7"
+                        textColor: "#0f172a"
+                        tipText: "Agent detected, but pairing key does not match — open Settings → Pairing & Security on that PC and apply the shared pairing password"
                     }
 
                     FlagBadge {

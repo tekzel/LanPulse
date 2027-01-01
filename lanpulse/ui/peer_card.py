@@ -189,6 +189,10 @@ class PeerCard(QtWidgets.QFrame):
         self.name_label.setFont(name_font)
         name_row.addWidget(self.name_label)
 
+        self.unpd_flag = FlagBadge("UNPD", "#38bdf8", "#0284c7", self)
+        self.unpd_flag.setVisible(False)
+        name_row.addWidget(self.unpd_flag)
+
         self.upd_flag = FlagBadge("UPD", "#facc15", "#ca8a04", self)
         self.upd_flag.setVisible(False)
         name_row.addWidget(self.upd_flag)
@@ -336,6 +340,12 @@ class PeerCard(QtWidgets.QFrame):
         if pinned:
             badges.append("★")
         self.name_label.setText(f"{name}  ({' · '.join(badges)})" if badges else name)
+
+        self.unpd_flag.setVisible(managed and not paired)
+        self.unpd_flag.setToolTip(
+            "Agent detected, but pairing key does not match — open Settings → Pairing & Security "
+            "on that PC and apply the shared pairing password"
+        )
 
         upd_cnt = int(peer.get("updates_available") or 0)
         upd_sum = str(peer.get("updates_summary") or "")

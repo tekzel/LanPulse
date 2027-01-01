@@ -13,6 +13,7 @@ from lanpulse.config import (
     derive_secret_from_password,
     generate_secret,
     load_effective_secret,
+    read_secret_file,
 )
 from lanpulse.netinfo import get_local_host_info
 from lanpulse.qt_compat import QtCore, QtWidgets
@@ -66,6 +67,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self._repo_dir = repo_dir
         self._on_check_updates = on_check_updates
         self._result_config: Optional[AppConfig] = None
+        self._applied_agent_key: str = ""
 
         self._build_ui()
 
@@ -206,8 +208,18 @@ class SettingsDialog(QtWidgets.QDialog):
         key_layout.addLayout(key_actions)
         sec_layout.addWidget(key_group)
 
-        self.agent_status_label = QtWidgets.QLabel(f"Agent key file: {self._orig_config.secret_file}")
-        self.agent_status_label.setStyleSheet("color: #94a3b8;")
+        agent_key = read_secret_file(self._orig_config.secret_file)
+        user_key = (self._orig_config.cluster_secret or "").strip()
+        if user_key and agent_key and user_key != agent_key:
+            self.agent_status_label = QtWidgets.QLabel(
+                "⚠ Local agent key differs from tray config — click 'Apply to Local Agent…'"
+            )
+            self.agent_status_label.setStyleSheet("color: #f59e0b;")
+        else:
+            self.agent_status_label = QtWidgets.QLabel(
+                f"Agent key file: {self._orig_config.secret_file}"
+            )
+            self.agent_status_label.setStyleSheet("color: #94a3b8;")
         sec_layout.addWidget(self.agent_status_label)
         sec_layout.addStretch(1)
         tabs.addTab(sec_tab, "Pairing & Security")
@@ -359,15 +371,15 @@ class SettingsDialog(QtWidgets.QDialog):
             cb.setText(self.secret_edit.text().strip())
             self.agent_status_label.setText("Copied secret key to clipboard.")
 
-    def _apply_to_local_agent(self) -> None:
-        key = self.secret_edit.text().strip()
+    def _apply_to_local_agent(self, key_override: Optional[str] = None) -> bool:
+        key = (key_override if key_override is not None else self.secret_edit.text()).strip()
         if not key:
             QtWidgets.QMessageBox.warning(self, "LanPulse", "Enter or generate a secret key first.")
-            return
+            return False
         helper = self._repo_dir / "scripts" / "lanpulse-set-key.sh"
         if not helper.exists():
             QtWidgets.QMessageBox.warning(self, "LanPulse", f"Helper not found: {helper}")
-            return
+            return False
         try:
             proc = subprocess.run(
                 ["pkexec", str(helper), key],
@@ -376,12 +388,33 @@ class SettingsDialog(QtWidgets.QDialog):
                 timeout=60,
             )
             if proc.returncode == 0:
+                self._applied_agent_key = key
                 self.agent_status_label.setText("Updated local agent key and reloaded service.")
-            else:
-                msg = (proc.stderr or proc.stdout or "pkexec cancelled or failed").strip()
-                QtWidgets.QMessageBox.warning(self, "LanPulse", f"Failed updating agent key:\n{msg}")
+                self.agent_status_label.setStyleSheet("color: #22c55e;")
+                return True
+            msg = (proc.stderr or proc.stdout or "pkexec cancelled or failed").strip()
+            QtWidgets.QMessageBox.warning(self, "LanPulse", f"Failed updating agent key:\n{msg}")
+            return False
         except (OSError, subprocess.SubprocessError) as exc:
             QtWidgets.QMessageBox.warning(self, "LanPulse", f"Error launching pkexec:\n{exc}")
+            return False
+
+    def _should_offer_agent_sync(self, new_key: str, pw_entered: bool) -> bool:
+        if not new_key or new_key == self._applied_agent_key:
+            return False
+        agent_key = read_secret_file(self._orig_config.secret_file)
+        if agent_key == new_key:
+            return False
+        helper = self._repo_dir / "scripts" / "lanpulse-set-key.sh"
+        if not helper.exists():
+            return False
+        has_local_agent = bool(agent_key) or Path(
+            "/etc/systemd/system/lanpulse-agent.service"
+        ).exists()
+        if not has_local_agent:
+            return False
+        orig_effective = load_effective_secret(self._orig_config)
+        return pw_entered or new_key != orig_effective or bool(agent_key and agent_key != new_key)
 
     def _on_save(self) -> None:
         cfg = AppConfig.from_dict(self._orig_config.to_dict())
@@ -392,7 +425,8 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg.show_self_in_list = self.show_self_cb.isChecked()
         cfg.autostart = self.autostart_cb.isChecked()
         cfg.check_updates_enabled = self.check_updates_cb.isChecked()
-        if self.password_edit.text().strip():
+        pw_entered = bool(self.password_edit.text().strip())
+        if pw_entered:
             cfg.cluster_secret = derive_secret_from_password(self.password_edit.text())
         else:
             cfg.cluster_secret = self.secret_edit.text().strip()
@@ -413,6 +447,27 @@ class SettingsDialog(QtWidgets.QDialog):
         cfg.clamp()
         cfg.save()
         sync_autostart_entry(cfg.autostart, self._repo_dir)
+        if self._should_offer_agent_sync(cfg.cluster_secret, pw_entered):
+            yes = (
+                QtWidgets.QMessageBox.StandardButton.Yes
+                if hasattr(QtWidgets.QMessageBox, "StandardButton")
+                else QtWidgets.QMessageBox.Yes
+            )
+            no = (
+                QtWidgets.QMessageBox.StandardButton.No
+                if hasattr(QtWidgets.QMessageBox, "StandardButton")
+                else QtWidgets.QMessageBox.No
+            )
+            ans = QtWidgets.QMessageBox.question(
+                self,
+                "Apply Key to Local Agent?",
+                "Apply this pairing key to this computer's local lanpulse-agent service as well?\n\n"
+                "(Required so other LanPulse PCs see this computer as Paired.)",
+                yes | no,
+                yes,
+            )
+            if ans == yes:
+                self._apply_to_local_agent(key_override=cfg.cluster_secret)
         self._result_config = cfg
         self.accept()
 

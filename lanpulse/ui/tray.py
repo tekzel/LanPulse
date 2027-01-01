@@ -221,6 +221,8 @@ class LanPulseTray(QtWidgets.QSystemTrayIcon):
             rem = max(0, int(round(float(peer.get("countdown_until") or 0) - time.time())))
             st_label = f"Sleeping in {rem}s"
         flags = ""
+        if bool(peer.get("managed", False)) and not bool(peer.get("paired", False)):
+            flags += "  [UNPD]"
         if int(peer.get("updates_available") or 0) > 0:
             flags += "  [UPD]"
         if bool(peer.get("reboot_required", False)):

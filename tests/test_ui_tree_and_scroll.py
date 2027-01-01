@@ -160,6 +160,61 @@ class TestUITreeAndScroll(unittest.TestCase):
                 win.deleteLater()
                 self._process_events()
 
+    def test_settings_save_offers_local_agent_key_sync(self) -> None:
+        from unittest import mock
+        from lanpulse.config import derive_secret_from_password
+        from lanpulse.ui.settings_dialog import SettingsDialog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp) / "repo"
+            helper = repo_dir / "scripts" / "lanpulse-set-key.sh"
+            helper.parent.mkdir(parents=True)
+            helper.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+            secret_file = Path(tmp) / "secret.key"
+            secret_file.write_text("old-agent-key\n", encoding="utf-8")
+
+            cfg_file = Path(tmp) / "config.json"
+            cfg = AppConfig(cluster_secret="old-agent-key", secret_file=str(secret_file))
+
+            # 1. Entering a new pairing password prompts to apply to local agent on Save
+            dlg = SettingsDialog(cfg, repo_dir)
+            dlg.password_edit.setText("new-pair-pw")
+            expected_key = derive_secret_from_password("new-pair-pw")
+            yes_btn = (
+                QtWidgets.QMessageBox.StandardButton.Yes
+                if hasattr(QtWidgets.QMessageBox, "StandardButton")
+                else QtWidgets.QMessageBox.Yes
+            )
+            with mock.patch.object(cfg.__class__, "save"), mock.patch(
+                "lanpulse.ui.settings_dialog.sync_autostart_entry"
+            ), mock.patch.object(
+                QtWidgets.QMessageBox, "question", return_value=yes_btn
+            ) as q_mock, mock.patch.object(
+                dlg, "_apply_to_local_agent", return_value=True
+            ) as apply_mock:
+                dlg._on_save()
+                q_mock.assert_called_once()
+                apply_mock.assert_called_once_with(key_override=expected_key)
+            dlg.close()
+            dlg.deleteLater()
+
+            # 2. When secret_file already matches saved key, no prompt is shown
+            secret_file.write_text(f"{expected_key}\n", encoding="utf-8")
+            cfg_synced = AppConfig(cluster_secret=expected_key, secret_file=str(secret_file))
+            dlg2 = SettingsDialog(cfg_synced, repo_dir)
+            with mock.patch.object(cfg_synced.__class__, "save"), mock.patch(
+                "lanpulse.ui.settings_dialog.sync_autostart_entry"
+            ), mock.patch.object(
+                QtWidgets.QMessageBox, "question", return_value=yes_btn
+            ) as q_mock2:
+                dlg2._on_save()
+                q_mock2.assert_not_called()
+            dlg2.close()
+            dlg2.deleteLater()
+            self._process_events()
+            _ = cfg_file
+
 
 if __name__ == "__main__":
     unittest.main()

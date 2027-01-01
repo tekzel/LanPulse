@@ -193,6 +193,36 @@ class TestMonitorStateMachine(unittest.TestCase):
         self.assertFalse(accepted)
         self.assertEqual(self.mon.get_peer("altair1")["state"], "awake")
 
+    def test_paired_transition_emits_peers_changed_immediately(self) -> None:
+        changed = [0]
+        self.mon.add_peers_changed_listener(lambda: changed.__setitem__(0, changed[0] + 1))
+
+        unsigned_hb = {
+            "type": "HEARTBEAT",
+            "id": "aqua1",
+            "name": "aqua",
+            "ip": "10.0.0.55",
+            "mac": "aa:bb:cc:dd:ee:55",
+            "os": "Linux Mint 27",
+            "wol_enabled": True,
+            "state": "awake",
+            "ts": int(self.clock.now),
+        }
+        self.assertTrue(self.mon.handle_packet(unsigned_hb))
+        p_unpaired = self.mon.get_peer("aqua1")
+        self.assertIsNotNone(p_unpaired)
+        self.assertTrue(p_unpaired["managed"])
+        self.assertFalse(p_unpaired["paired"])
+        self.assertEqual(p_unpaired["state"], "awake")
+
+        before_count = changed[0]
+        signed_hb = sign_message(dict(unsigned_hb), self.secret)
+        self.assertTrue(self.mon.handle_packet(signed_hb))
+        p_paired = self.mon.get_peer("aqua1")
+        self.assertTrue(p_paired["paired"])
+        self.assertEqual(p_paired["state"], "awake")
+        self.assertEqual(changed[0], before_count + 1)
+
     def test_persistence_roundtrip(self) -> None:
         self.mon.handle_packet(self._hb())
         self.mon.update_peer("altair1", {"alias": "Main PC", "pinned": True})

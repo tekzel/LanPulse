@@ -238,6 +238,53 @@ class TestAgentAndLocalAPI(unittest.TestCase):
 
         self.assertEqual(errors, [], f"logind loop raised: {errors}")
 
+    def test_reload_secret_wakes_heartbeat_immediately(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            secret_path = Path(tmp) / "secret.key"
+            secret_path.write_text("old-secret\n", encoding="utf-8")
+
+            agent = LanPulseAgent(
+                secret_file=str(secret_path),
+                udp_port=47555,
+                tcp_port=0,
+                heartbeat_interval=30.0,
+                bind_ip="127.0.0.1",
+                use_logind=False,
+                dry_run_power=True,
+                broadcast_addrs=["127.0.0.1"],
+            )
+            calls: list[tuple[str, str, int, str]] = []
+            initial_sent = threading.Event()
+            reload_sent = threading.Event()
+
+            def fake_broadcast(msg_type: str, state: str, repeats: int = 1, **_kwargs) -> None:
+                calls.append((msg_type, state, repeats, agent.get_secret()))
+                if len(calls) == 1:
+                    initial_sent.set()
+                elif len(calls) >= 2:
+                    reload_sent.set()
+
+            with mock.patch.object(agent, "broadcast_state", side_effect=fake_broadcast):
+                hb_thread = threading.Thread(target=agent._heartbeat_loop, daemon=True)
+                hb_thread.start()
+                try:
+                    self.assertTrue(initial_sent.wait(timeout=1.5))
+                    secret_path.write_text("new-secret\n", encoding="utf-8")
+                    reloaded = agent.reload_secret()
+                    self.assertEqual(reloaded, "new-secret")
+                    self.assertTrue(reload_sent.wait(timeout=1.5))
+                finally:
+                    agent.stop()
+                    hb_thread.join(timeout=1.5)
+
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertEqual(calls[0][3], "old-secret")
+            self.assertEqual(calls[1][0], "HEARTBEAT")
+            self.assertEqual(calls[1][2], 2)
+            self.assertEqual(calls[1][3], "new-secret")
+
 
 if __name__ == "__main__":
     unittest.main()

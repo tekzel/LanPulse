@@ -79,6 +79,7 @@ type Agent struct {
 	actualTCPPort int
 
 	powerMu            sync.Mutex
+	pendingGen         uint64
 	pendingTimer       *time.Timer
 	pendingAction      string
 	pendingUntil       float64
@@ -367,6 +368,7 @@ func (a *Agent) TriggerHeartbeat() {
 func (a *Agent) CancelPendingPower() map[string]any {
 	a.powerMu.Lock()
 	wasPending := a.pendingTimer != nil
+	a.pendingGen++
 	if a.pendingTimer != nil {
 		a.pendingTimer.Stop()
 		a.pendingTimer = nil
@@ -393,6 +395,8 @@ func (a *Agent) schedulePowerAction(action string, delaySec int, requester strin
 	var targetTime float64
 
 	a.powerMu.Lock()
+	a.pendingGen++
+	gen := a.pendingGen
 	if a.pendingTimer != nil {
 		a.pendingTimer.Stop()
 		a.pendingTimer = nil
@@ -406,7 +410,7 @@ func (a *Agent) schedulePowerAction(action string, delaySec int, requester strin
 		a.pendingUntil = targetTime
 		a.pendingRequester = requester
 		a.pendingTimer = time.AfterFunc(time.Duration(delaySec)*time.Second, func() {
-			a.executeScheduledPower(action)
+			a.executeScheduledPower(action, gen)
 		})
 		resp = map[string]any{
 			"ok":              true,
@@ -419,7 +423,7 @@ func (a *Agent) schedulePowerAction(action string, delaySec int, requester strin
 		a.pendingUntil = now + 0.15
 		a.pendingRequester = requester
 		a.pendingTimer = time.AfterFunc(150*time.Millisecond, func() {
-			a.executeScheduledPower(action)
+			a.executeScheduledPower(action, gen)
 		})
 		resp = map[string]any{
 			"ok":        true,
@@ -448,8 +452,12 @@ func (a *Agent) schedulePowerAction(action string, delaySec int, requester strin
 	return resp
 }
 
-func (a *Agent) executeScheduledPower(action string) {
+func (a *Agent) executeScheduledPower(action string, gen uint64) {
 	a.powerMu.Lock()
+	if a.pendingGen != gen {
+		a.powerMu.Unlock()
+		return
+	}
 	a.pendingTimer = nil
 	a.pendingAction = ""
 	a.pendingUntil = 0
@@ -597,6 +605,7 @@ func (a *Agent) Stop() {
 	a.stopOnce.Do(func() {
 		close(a.stopCh)
 		a.powerMu.Lock()
+		a.pendingGen++
 		if a.pendingTimer != nil {
 			a.pendingTimer.Stop()
 			a.pendingTimer = nil
@@ -672,18 +681,18 @@ func (a *Agent) udpDiscoverLoop(conn *net.UDPConn) {
 func (a *Agent) heartbeatLoop() {
 	defer a.wg.Done()
 
-	a.updatesCache.Get(true, func(st updates.Status) {
+	onUpdatesChanged := func(st updates.Status) {
 		select {
 		case <-a.stopCh:
 			return
 		default:
 		}
-		if st.UpdatesAvailable > 0 || st.RebootRequired {
-			state, extra := a.currentStateAndExtra()
-			a.BroadcastState("HEARTBEAT", state, 1, 40*time.Millisecond, extra)
-			a.notifyListeners()
-		}
-	})
+		state, extra := a.currentStateAndExtra()
+		a.BroadcastState("HEARTBEAT", state, 1, 40*time.Millisecond, extra)
+		a.notifyListeners()
+	}
+
+	a.updatesCache.Get(true, onUpdatesChanged)
 
 	state, extra := a.currentStateAndExtra()
 	a.BroadcastState("HEARTBEAT", state, 1, 40*time.Millisecond, extra)
@@ -708,6 +717,7 @@ func (a *Agent) heartbeatLoop() {
 			st, ex := a.currentStateAndExtra()
 			a.BroadcastState("HEARTBEAT", st, repeats, delay, ex)
 		case <-ticker.C:
+			a.updatesCache.Get(true, onUpdatesChanged)
 			st, ex := a.currentStateAndExtra()
 			a.BroadcastState("HEARTBEAT", st, 1, 40*time.Millisecond, ex)
 		}

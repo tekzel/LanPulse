@@ -300,13 +300,13 @@ func createAllUsersShortcut(exePath string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if err := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED); err != nil {
-		oleErr, ok := err.(*ole.OleError)
-		if !ok || (oleErr.Code() != 1 && oleErr.Code() != 0x80010106) {
-			return err
-		}
-	} else {
+	err := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
+	if err == nil {
 		defer ole.CoUninitialize()
+	} else if oleErr, ok := err.(*ole.OleError); ok && oleErr.Code() == 1 {
+		defer ole.CoUninitialize()
+	} else if oleErr, ok := err.(*ole.OleError); !ok || oleErr.Code() != 0x80010106 {
+		return err
 	}
 
 	unk, err := oleutil.CreateObject("WScript.Shell")

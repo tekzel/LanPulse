@@ -87,3 +87,16 @@ func TestCacheRespectsDisableEnv(t *testing.T) {
 		t.Fatalf("expected probe disabled via env, called=%v st=%+v", called, st)
 	}
 }
+
+func TestCacheLiveRebootBeforeInitialProbe(t *testing.T) {
+	cache := NewCache(func() Status {
+		time.Sleep(50 * time.Millisecond)
+		return Status{RebootRequired: true, UpdatesSummary: "Reboot required to finish applying updates"}
+	}, func() bool { return true }, time.Hour)
+
+	// Even before async probe finishes, Get(false, nil) must reflect live RebootRequired
+	st := cache.Get(false, nil)
+	if !st.RebootRequired || st.UpdatesSummary == "" {
+		t.Fatalf("expected immediate live reboot status before initial probe, got %+v", st)
+	}
+}

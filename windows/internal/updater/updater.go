@@ -377,11 +377,18 @@ func ApplyStagedBinary(
 
 	hadOriginal := false
 	if _, err := os.Stat(targetPath); err == nil {
-		if err := os.Rename(targetPath, backupPath); err != nil {
+		var renameErr error
+		for attempt := 0; attempt < 5; attempt++ {
+			if renameErr = os.Rename(targetPath, backupPath); renameErr == nil {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		if renameErr != nil {
 			if startService != nil {
 				_ = startService()
 			}
-			return fmt.Errorf("backup existing binary: %w", err)
+			return fmt.Errorf("backup existing binary: %w", renameErr)
 		}
 		hadOriginal = true
 	}

@@ -40,6 +40,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Ensure TLS 1.2 is enabled on Windows 10 1809 / PowerShell 5.1 defaults for GitHub API/Downloads
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
+
 $RepoOwner    = "tekzel"
 $RepoName     = "LanPulse"
 $ReleaseAPI   = "https://api.github.com/repos/$RepoOwner/$RepoName/releases/latest"
@@ -62,11 +67,12 @@ function Write-OwnerTempSecret {
         $acl = Get-Acl $tmp
         $acl.SetAccessRuleProtection($true, $false)
         $acl.Access | ForEach-Object { $acl.RemoveAccessRule($_) | Out-Null }
-        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($me, "FullControl", "Allow")
-        $acl.AddAccessRule($rule)
-        $admins = New-Object System.Security.AccessControl.FileSystemAccessRule("BUILTIN\Administrators", "FullControl", "Allow")
-        $acl.AddAccessRule($admins)
+        $meSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+        $adminsSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+        $systemSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($meSid, "FullControl", "Allow")))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, "FullControl", "Allow")))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, "FullControl", "Allow")))
         Set-Acl -Path $tmp -AclObject $acl
     } catch { }
     return $tmp
@@ -75,12 +81,15 @@ function Write-OwnerTempSecret {
 function Invoke-SelfElevate {
     Write-Host "Administrator privileges are required. Requesting UAC elevation..." -ForegroundColor Cyan
     $scriptPath = $PSCommandPath
-    $tempScript = ""
     $tempFiles = @()
     if ([string]::IsNullOrWhiteSpace($scriptPath) -or -not (Test-Path $scriptPath)) {
-        # Invoked via `irm ... | iex` — download script to a temp file before elevating
         $tempScript = Join-Path $env:TEMP ("lanpulse-install-" + [Guid]::NewGuid().ToString("N") + ".ps1")
-        Invoke-WebRequest -UseBasicParsing -Uri $ScriptRawURL -OutFile $tempScript
+        $selfDef = $MyInvocation.MyCommand.Definition
+        if (-not [string]::IsNullOrWhiteSpace($selfDef) -and $selfDef -match "LanPulse Native Windows Client") {
+            [System.IO.File]::WriteAllText($tempScript, $selfDef, [System.Text.UTF8Encoding]::new($false))
+        } else {
+            Invoke-WebRequest -UseBasicParsing -Uri $ScriptRawURL -OutFile $tempScript
+        }
         $scriptPath = $tempScript
         $tempFiles += $tempScript
     }
@@ -206,6 +215,14 @@ function Download-VerifiedBinary {
     }
 }
 
+function Invoke-ApplyKey {
+    param([string[]]$ArgsList)
+    & $InstallExe apply-key @ArgsList
+    if ($LASTEXITCODE -ne 0) {
+        throw "lanpulse.exe apply-key failed with exit code $LASTEXITCODE"
+    }
+}
+
 function Enable-EthernetWoL {
     Write-Host "`nConfiguring Wake-on-LAN on wired Ethernet adapters..." -ForegroundColor Cyan
     $adapters = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object {
@@ -230,8 +247,10 @@ function Enable-EthernetWoL {
             } catch { }
         }
     }
+}
 
-    # Check Windows Fast Startup (HiberbootEnabled) — commonly breaks Wake-on-LAN after Shutdown
+function Configure-FastStartup {
+    param([bool]$Interactive)
     $powerKey = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"
     $hiberboot = 0
     try {
@@ -243,7 +262,7 @@ function Enable-EthernetWoL {
         Write-Host "  WARNING: Windows Fast Startup is currently ENABLED (HiberbootEnabled = 1)." -ForegroundColor Yellow
         Write-Host "  Fast Startup uses hybrid hibernation on Shutdown, which prevents Wake-on-LAN on many PCs." -ForegroundColor Yellow
         $doDisable = $DisableFastStartup.IsPresent
-        if (-not $doDisable -and -not $NonInteractive) {
+        if (-not $doDisable -and $Interactive) {
             $doDisable = Prompt-YesNo "  Disable Windows Fast Startup so Wake-on-LAN works reliably after Shutdown?" $true
         }
         if ($doDisable) {
@@ -284,7 +303,7 @@ function Setup-RemoteServices {
         }
     }
 
-    # 2. Remote Desktop (RDP, port 3389) — gracefully handle Windows Home editions
+    # 2. Remote Desktop (RDP, port 3389) — gracefully handle Windows Home editions & localized Windows
     $edition = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "EditionID" -ErrorAction SilentlyContinue).EditionID
     if ($edition -match "^Core") {
         Write-Host "  [INFO] Windows Home edition ($edition) detected — native Windows RDP Server requires Pro/Enterprise (skipping RDP)." -ForegroundColor DarkYellow
@@ -300,21 +319,32 @@ function Setup-RemoteServices {
             }
             if ($wantRDP) {
                 Set-ItemProperty -Path $tsKey -Name "fDenyTSConnections" -Value 0 -Type DWord
-                Get-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Profile -match "Private|Domain" -or $_.Profile -eq "Any" } |
-                    Set-NetFirewallRule -Profile Private,Domain -Enabled True -ErrorAction SilentlyContinue | Out-Null
+                $rdpRules = Get-NetFirewallRule -Group "@FirewallAPI.dll,-28752" -ErrorAction SilentlyContinue
+                if (-not $rdpRules) {
+                    $rdpRules = Get-NetFirewallRule -Name "RemoteDesktop-UserMode-In-TCP" -ErrorAction SilentlyContinue
+                }
+                if ($rdpRules) {
+                    $rdpRules | Set-NetFirewallRule -Profile Private,Domain -Enabled True -ErrorAction SilentlyContinue | Out-Null
+                }
                 Write-Host "  [OK] Remote Desktop enabled (Private & Domain networks)." -ForegroundColor Green
             }
         }
     }
 
-    # 3. SMB File Sharing (port 445)
+    # 3. SMB File Sharing (port 445) — locale-independent group + valid Set-NetFirewallRule pipeline
     $wantSMB = $EnableSMB.IsPresent -or $InstallAllServices.IsPresent
     if (-not $wantSMB -and $Interactive) {
         $wantSMB = Prompt-YesNo "  Enable File & Printer Sharing (SMB) firewall rules on Private networks?" $false
     }
     if ($wantSMB) {
-        Enable-NetFirewallRule -DisplayGroup "File and Printer Sharing" -Profile Private -ErrorAction SilentlyContinue | Out-Null
+        $smbRules = Get-NetFirewallRule -Name "FPS-SMB-In-TCP" -ErrorAction SilentlyContinue
+        if (-not $smbRules) {
+            $smbRules = Get-NetFirewallRule -Group "@FirewallAPI.dll,-28502" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Direction -eq "Inbound" }
+        }
+        if ($smbRules) {
+            $smbRules | Set-NetFirewallRule -Profile Private -Enabled True -ErrorAction SilentlyContinue | Out-Null
+        }
         Write-Host "  [OK] File & Printer Sharing enabled on Private networks." -ForegroundColor Green
         Write-Host "  Note: LanPulse advertises 'smb' once at least one non-admin shared folder exists." -ForegroundColor DarkGray
     }
@@ -323,7 +353,6 @@ function Setup-RemoteServices {
 function Start-TrayInUserSession {
     param([string]$ExePath)
     try {
-        # Launching via a limited interactive scheduled task ensures the tray runs in the user's medium-integrity session
         $taskName = "LanPulseLaunchTrayOnce"
         $loggedOnUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
         if ($loggedOnUser) {
@@ -394,15 +423,15 @@ if ($BinaryPath) {
 
 # 2. Configure Pairing Secret (delegating PBKDF2 to lanpulse.exe so crypto is never duplicated)
 if ($PasswordFile -and (Test-Path $PasswordFile)) {
-    & $InstallExe apply-key --password-file $PasswordFile --delete-file
+    Invoke-ApplyKey @("--password-file", $PasswordFile, "--delete-file")
 } elseif ($Password) {
     $tmpPw = Write-OwnerTempSecret -Value $Password
-    & $InstallExe apply-key --password-file $tmpPw --delete-file
+    Invoke-ApplyKey @("--password-file", $tmpPw, "--delete-file")
 } elseif ($SecretFile -and (Test-Path $SecretFile)) {
-    & $InstallExe apply-key --file $SecretFile --delete-file
+    Invoke-ApplyKey @("--file", $SecretFile, "--delete-file")
 } elseif ($Secret) {
     $tmpSec = Write-OwnerTempSecret -Value $Secret
-    & $InstallExe apply-key --file $tmpSec --delete-file
+    Invoke-ApplyKey @("--file", $tmpSec, "--delete-file")
 } elseif (-not (Test-Path $SecretPath) -and -not $NonInteractive) {
     Write-Host ""
     $secPw1 = Read-Host -AsSecureString "Enter your LanPulse Pairing Password (leave blank to pair later in Settings)"
@@ -417,7 +446,7 @@ if ($PasswordFile -and (Test-Path $PasswordFile)) {
             throw "Pairing passwords did not match."
         }
         $tmpPw = Write-OwnerTempSecret -Value $plain1
-        & $InstallExe apply-key --password-file $tmpPw --delete-file
+        Invoke-ApplyKey @("--password-file", $tmpPw, "--delete-file")
         Write-Host "Derived 256-bit cluster key and saved with restricted NTFS ACLs." -ForegroundColor Green
     }
 }
@@ -443,6 +472,9 @@ if (-not $doWoL -and -not $NonInteractive) {
 }
 if ($doWoL) {
     Enable-EthernetWoL
+}
+if ($doWoL -or $DisableFastStartup.IsPresent) {
+    Configure-FastStartup -Interactive (-not $NonInteractive)
 }
 
 # 5. Optional Remote-Access Services (SSH, RDP, SMB)

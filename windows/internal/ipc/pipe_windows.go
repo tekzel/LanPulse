@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -28,17 +27,33 @@ var (
 	procWaitNamedPipe = modKernel32.NewProc("WaitNamedPipeW")
 )
 
-// overlappedPipe wraps a FILE_FLAG_OVERLAPPED Windows Named Pipe handle so concurrent
-// Read and Write calls never deadlock each other and Close unblocks pending I/O cleanly.
+// overlappedPipe wraps a FILE_FLAG_OVERLAPPED Windows Named Pipe handle with active-I/O
+// reference counting so Close() cancels pending IRPs and waits for all Read/Write calls
+// to drain before calling CloseHandle (preventing handle-reuse races and kernel UAF).
 type overlappedPipe struct {
+	mu     sync.Mutex
 	handle windows.Handle
-	closed atomic.Bool
+	closed bool
+	active sync.WaitGroup
+}
+
+func (p *overlappedPipe) acquire() (windows.Handle, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.handle == 0 || p.handle == windows.InvalidHandle {
+		return 0, false
+	}
+	p.active.Add(1)
+	return p.handle, true
 }
 
 func (p *overlappedPipe) Read(buf []byte) (int, error) {
-	if p.closed.Load() {
+	h, ok := p.acquire()
+	if !ok {
 		return 0, io.EOF
 	}
+	defer p.active.Done()
+
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
@@ -48,9 +63,9 @@ func (p *overlappedPipe) Read(buf []byte) (int, error) {
 	var ov windows.Overlapped
 	ov.HEvent = ev
 	var done uint32
-	err = windows.ReadFile(p.handle, buf, &done, &ov)
+	err = windows.ReadFile(h, buf, &done, &ov)
 	if err == windows.ERROR_IO_PENDING {
-		err = windows.GetOverlappedResult(p.handle, &ov, &done, true)
+		err = windows.GetOverlappedResult(h, &ov, &done, true)
 	}
 	if err != nil {
 		if err == windows.ERROR_BROKEN_PIPE || err == windows.ERROR_PIPE_NOT_CONNECTED || err == windows.ERROR_OPERATION_ABORTED {
@@ -65,9 +80,12 @@ func (p *overlappedPipe) Read(buf []byte) (int, error) {
 }
 
 func (p *overlappedPipe) Write(buf []byte) (int, error) {
-	if p.closed.Load() {
+	h, ok := p.acquire()
+	if !ok {
 		return 0, io.ErrClosedPipe
 	}
+	defer p.active.Done()
+
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
@@ -77,9 +95,9 @@ func (p *overlappedPipe) Write(buf []byte) (int, error) {
 	var ov windows.Overlapped
 	ov.HEvent = ev
 	var done uint32
-	err = windows.WriteFile(p.handle, buf, &done, &ov)
+	err = windows.WriteFile(h, buf, &done, &ov)
 	if err == windows.ERROR_IO_PENDING {
-		err = windows.GetOverlappedResult(p.handle, &ov, &done, true)
+		err = windows.GetOverlappedResult(h, &ov, &done, true)
 	}
 	if err != nil {
 		return int(done), err
@@ -88,11 +106,30 @@ func (p *overlappedPipe) Write(buf []byte) (int, error) {
 }
 
 func (p *overlappedPipe) Close() error {
-	if p.closed.Swap(true) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
 		return nil
 	}
-	_ = windows.CancelIoEx(p.handle, nil)
-	return windows.CloseHandle(p.handle)
+	p.closed = true
+	h := p.handle
+	p.mu.Unlock()
+
+	if h != 0 && h != windows.InvalidHandle {
+		_ = windows.CancelIoEx(h, nil)
+	}
+	// Wait for all in-flight Read/Write operations to finish before closing the OS handle.
+	p.active.Wait()
+
+	p.mu.Lock()
+	h = p.handle
+	p.handle = windows.InvalidHandle
+	p.mu.Unlock()
+
+	if h != 0 && h != windows.InvalidHandle {
+		return windows.CloseHandle(h)
+	}
+	return nil
 }
 
 func createPipeInstance(pipeName string) (windows.Handle, error) {
@@ -142,16 +179,23 @@ func waitForConnect(h windows.Handle, stopCh <-chan struct{}) error {
 		return err
 	}
 
-	// Poll wait handle with short timeout so stopCh terminates cleanly
+	cancelAndWait := func() {
+		_ = windows.CancelIoEx(h, &ov)
+		var transferred uint32
+		// Always block until the kernel completes the canceled IRP before ov/ev leave scope.
+		_ = windows.GetOverlappedResult(h, &ov, &transferred, true)
+	}
+
 	for {
 		select {
 		case <-stopCh:
-			_ = windows.CancelIoEx(h, &ov)
+			cancelAndWait()
 			return errors.New("server stopped")
 		default:
 		}
 		res, wErr := windows.WaitForSingleObject(ev, 200)
 		if wErr != nil {
+			cancelAndWait()
 			return wErr
 		}
 		if res == windows.WAIT_OBJECT_0 {
@@ -188,7 +232,7 @@ func dialPipe(pipeName string) (io.ReadWriteCloser, error) {
 	return nil, errors.New("named pipe busy")
 }
 
-// Server listens on \\.\pipe\LanPulseClient and dispatches clients to Hub.
+// Server listens on a Windows Named Pipe and dispatches clients to Hub.
 type Server struct {
 	pipeName string
 	hub      *Hub
@@ -197,10 +241,18 @@ type Server struct {
 	wg       sync.WaitGroup
 }
 
-// NewServer creates a Named Pipe IPC Server backed by ag.
+// NewServer creates a Named Pipe IPC Server backed by ag on the default PipeName.
 func NewServer(ag *agent.Agent) *Server {
+	return NewServerWithName(ag, PipeName)
+}
+
+// NewServerWithName creates a Named Pipe IPC Server on a custom pipe name (useful for isolated tests).
+func NewServerWithName(ag *agent.Agent, pipeName string) *Server {
+	if pipeName == "" {
+		pipeName = PipeName
+	}
 	return &Server{
-		pipeName: PipeName,
+		pipeName: pipeName,
 		hub:      NewHub(ag),
 		stopCh:   make(chan struct{}),
 	}
@@ -208,7 +260,6 @@ func NewServer(ag *agent.Agent) *Server {
 
 // Start launches the Named Pipe accept loop.
 func (s *Server) Start() error {
-	// Pre-create first instance to validate pipe creation synchronously
 	firstHandle, err := createPipeInstance(s.pipeName)
 	if err != nil {
 		return fmt.Errorf("create named pipe %s: %w", s.pipeName, err)

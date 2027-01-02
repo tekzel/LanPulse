@@ -93,20 +93,26 @@ func RunElevatedSelfUpdate(stagedPath, targetPath string) error {
 			return err
 		}
 		defer s.Close()
-		return s.Start()
+		if err := s.Start(); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			st, err := s.Query()
+			if err == nil {
+				if st.State == svc.Running {
+					return nil
+				}
+				if st.State == svc.Stopped {
+					return fmt.Errorf("%s stopped unexpectedly after start", service.ServiceName)
+				}
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+		return fmt.Errorf("timed out waiting for %s to enter Running state", service.ServiceName)
 	}
 
-	// Retry swap briefly in case the old tray process is still releasing its file handle
-	var lastErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		if err := ApplyStagedBinary(stagedPath, targetPath, stopFn, startFn); err == nil {
-			return nil
-		} else {
-			lastErr = err
-			time.Sleep(500 * time.Millisecond)
-		}
-	}
-	return lastErr
+	return ApplyStagedBinary(stagedPath, targetPath, stopFn, startFn)
 }
 
 // LaunchElevatedSelfUpdate runs an elevated child "lanpulse.exe self-update --source ... --target ..."

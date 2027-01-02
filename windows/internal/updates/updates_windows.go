@@ -52,14 +52,13 @@ func probeWindowsUpdateOfflineCount() int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
-		// S_FALSE (1) or RPC_E_CHANGED_MODE means COM is already initialized on this thread.
-		oleErr, ok := err.(*ole.OleError)
-		if !ok || (oleErr.Code() != 1 && oleErr.Code() != 0x80010106) {
-			return 0
-		}
-	} else {
+	err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED)
+	if err == nil {
 		defer ole.CoUninitialize()
+	} else if oleErr, ok := err.(*ole.OleError); ok && oleErr.Code() == 1 {
+		defer ole.CoUninitialize()
+	} else if oleErr, ok := err.(*ole.OleError); !ok || oleErr.Code() != 0x80010106 {
+		return 0
 	}
 
 	unknown, err := oleutil.CreateObject("Microsoft.Update.Session")

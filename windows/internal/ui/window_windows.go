@@ -358,6 +358,14 @@ func (sw *statusWindow) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam 
 		sw.app.quit()
 		return 0
 
+	case sw.app.msgTaskbarCreated:
+		if sw.app.msgTaskbarCreated != 0 && sw.app.tray != nil {
+			sw.app.tray.added = false
+			sw.app.tray.add(fmt.Sprintf("%s Client v%s", version.AppName, version.Version))
+			sw.app.tray.update(sw.app.currentSnapshot())
+		}
+		return 0
+
 	case wmAppSnapUpdate:
 		sw.app.handleSnapshotEvent()
 		return 0
@@ -375,8 +383,9 @@ func (sw *statusWindow) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam 
 		return 0
 
 	case wmTrayIcon:
+		const ninBalloonUserClick = 0x0405
 		switch uint32(lParam & 0xFFFF) {
-		case wmLButtonUp, wmLButtonDblClk:
+		case wmLButtonUp, wmLButtonDblClk, ninBalloonUserClick:
 			sw.showAndFocus(false)
 		case wmRButtonUp, wmContextMenu:
 			sw.app.tray.showMenu(sw.app.currentSnapshot(), sw.app.currentPendingUpdate())

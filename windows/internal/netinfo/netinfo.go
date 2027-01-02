@@ -20,6 +20,7 @@ type NetInterface struct {
 	Broadcast   string
 	MAC         string
 	IsWired     bool
+	IsVirtual   bool
 	WoLEnabled  bool
 }
 
@@ -228,10 +229,21 @@ func IsVirtualAdapter(name, description string) bool {
 	return false
 }
 
+func interfaceTier(iface NetInterface) int {
+	if iface.IsWired && !iface.IsVirtual {
+		return 0
+	}
+	if !iface.IsVirtual {
+		return 1
+	}
+	return 2
+}
+
 func sortInterfaces(ifaces []NetInterface) {
 	sort.SliceStable(ifaces, func(i, j int) bool {
-		if ifaces[i].IsWired != ifaces[j].IsWired {
-			return ifaces[i].IsWired
+		ti, tj := interfaceTier(ifaces[i]), interfaceTier(ifaces[j])
+		if ti != tj {
+			return ti < tj
 		}
 		return ifaces[i].Name < ifaces[j].Name
 	})

@@ -7,9 +7,10 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -26,6 +27,10 @@ var (
 	modNetapi32             = windows.NewLazySystemDLL("netapi32.dll")
 	procNetShareEnum        = modNetapi32.NewProc("NetShareEnum")
 	procNetApiBufferFree    = modNetapi32.NewProc("NetApiBufferFree")
+
+	smbFWCacheMu    sync.Mutex
+	smbFWCacheVal   bool
+	smbFWCacheUntil time.Time
 )
 
 const (
@@ -34,6 +39,7 @@ const (
 	ifOperStatusUp         = 1
 	tcpTableOwnerPIDListen = 3
 	mibTCPStateListen      = 2
+	smbFWCacheTTL          = 60 * time.Second
 )
 
 func getShortHostname() string {
@@ -95,6 +101,17 @@ func formatMACBytes(addr []byte) string {
 	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5])
 }
 
+func clampedPhysicalAddr(aa *windows.IpAdapterAddresses) []byte {
+	n := int(aa.PhysicalAddressLength)
+	if n > len(aa.PhysicalAddress) {
+		n = len(aa.PhysicalAddress)
+	}
+	if n < 0 {
+		n = 0
+	}
+	return aa.PhysicalAddress[:n]
+}
+
 func getAllAdaptersRaw() ([]*windows.IpAdapterAddresses, []byte) {
 	size := uint32(16384)
 	for attempt := 0; attempt < 3; attempt++ {
@@ -133,7 +150,7 @@ func getNetworkInterfaces() []NetInterface {
 		name := windows.UTF16PtrToString(aa.FriendlyName)
 		desc := windows.UTF16PtrToString(aa.Description)
 		adapterGUID := windows.BytePtrToString(aa.AdapterName)
-		mac := formatMACBytes(aa.PhysicalAddress[:aa.PhysicalAddressLength])
+		mac := formatMACBytes(clampedPhysicalAddr(aa))
 		isVirtual := IsVirtualAdapter(name, desc)
 		isWired := aa.IfType == ifTypeEthernetCSMACD && !isVirtual
 		wolReady := false
@@ -167,6 +184,7 @@ func getNetworkInterfaces() []NetInterface {
 				Broadcast:   ipv4Broadcast(ip, prefixLen),
 				MAC:         mac,
 				IsWired:     isWired,
+				IsVirtual:   isVirtual,
 				WoLEnabled:  wolReady,
 			})
 		}
@@ -191,7 +209,7 @@ func getAllPhysicalMACs(activeIfaces []NetInterface) []string {
 		if aa.IfType != ifTypeEthernetCSMACD && aa.IfType != ifTypeIEEE80211 {
 			continue
 		}
-		mac := formatMACBytes(aa.PhysicalAddress[:aa.PhysicalAddressLength])
+		mac := formatMACBytes(clampedPhysicalAddr(aa))
 		if mac == "" || seen[mac] {
 			continue
 		}
@@ -204,13 +222,14 @@ func getAllPhysicalMACs(activeIfaces []NetInterface) []string {
 	}
 
 	for _, iface := range activeIfaces {
-		if iface.MAC != "" && !seen[iface.MAC] {
-			seen[iface.MAC] = true
-			if iface.IsWired {
-				wired = append(wired, iface.MAC)
-			} else {
-				wireless = append(wireless, iface.MAC)
-			}
+		if iface.IsVirtual || iface.MAC == "" || seen[iface.MAC] {
+			continue
+		}
+		seen[iface.MAC] = true
+		if iface.IsWired {
+			wired = append(wired, iface.MAC)
+		} else {
+			wireless = append(wireless, iface.MAC)
 		}
 	}
 
@@ -246,31 +265,23 @@ func checkAdapterWoLReady(netCfgInstanceID string) bool {
 		}
 		defer k.Close()
 
-		// PnPCapabilities bit 0x10 (16) = "Allow this device to wake the computer" disabled when set on some drivers,
-		// while 0x100 (256) = "Only allow a magic packet to wake the computer".
 		pnp, _, pnpErr := k.GetIntegerValue("PnPCapabilities")
-		if pnpErr == nil && (pnp&0x10) != 0 && (pnp&0x100) == 0 {
-			return false
-		}
+		magicVal := ""
 		for _, prop := range []string{"*WakeOnMagicPacket", "WakeOnMagicPacket", "EnableWakeOnLan", "WakeOnLAN"} {
 			if val, _, err := k.GetStringValue(prop); err == nil {
-				v := strings.TrimSpace(strings.ToLower(val))
-				if v == "1" || v == "enabled" || v == "true" {
-					return true
-				}
-				if v == "0" || v == "disabled" || v == "false" {
-					return false
-				}
+				magicVal = val
+				break
 			}
 			if ival, _, err := k.GetIntegerValue(prop); err == nil {
-				return ival != 0
+				if ival != 0 {
+					magicVal = "1"
+				} else {
+					magicVal = "0"
+				}
+				break
 			}
 		}
-		// If PnPCapabilities explicitly enables magic-packet-only wake (0x100) without disabling wake.
-		if pnpErr == nil && (pnp&0x100) != 0 {
-			return true
-		}
-		return false
+		return EvaluateWoLRegistry(pnpErr == nil, pnp, magicVal)
 	}
 	return false
 }
@@ -308,7 +319,6 @@ func getListeningTCPPorts() []uint16 {
 
 func queryTCPListeners(family uint32) []uint16 {
 	var size uint32
-	// Initial sizing call
 	r1, _, _ := procGetExtendedTcpTable.Call(
 		0,
 		uintptr(unsafe.Pointer(&size)),
@@ -374,54 +384,75 @@ type shareInfo1 struct {
 }
 
 func hasNonAdminSMBShare() bool {
-	var bufPtr uintptr
+	var bufPtr unsafe.Pointer
 	var entriesRead uint32
 	var totalEntries uint32
 	var resumeHandle uint32
 
 	r1, _, _ := procNetShareEnum.Call(
-		0,                         // local server
-		1,                         // level 1 (SHARE_INFO_1)
+		0, // local server
+		1, // level 1 (SHARE_INFO_1)
 		uintptr(unsafe.Pointer(&bufPtr)),
-		0xFFFFFFFF,                // MAX_PREFERRED_LENGTH
+		0xFFFFFFFF, // MAX_PREFERRED_LENGTH
 		uintptr(unsafe.Pointer(&entriesRead)),
 		uintptr(unsafe.Pointer(&totalEntries)),
 		uintptr(unsafe.Pointer(&resumeHandle)),
 	)
-	if bufPtr != 0 {
-		defer procNetApiBufferFree.Call(bufPtr)
+	if bufPtr != nil {
+		defer procNetApiBufferFree.Call(uintptr(bufPtr))
 	}
 	if r1 != 0 && r1 != uintptr(windows.ERROR_MORE_DATA) {
 		return false
 	}
 
-	entrySize := unsafe.Sizeof(shareInfo1{})
-	for i := uint32(0); i < entriesRead; i++ {
-		entry := (*shareInfo1)(unsafe.Pointer(bufPtr + uintptr(i)*entrySize))
-		if entry == nil || entry.Name == nil {
+	entries := unsafe.Slice((*shareInfo1)(bufPtr), entriesRead)
+	for i := range entries {
+		if entries[i].Name == nil {
 			continue
 		}
-		name := windows.UTF16PtrToString(entry.Name)
-		if IsNonAdminDiskShare(name, entry.Type) {
+		name := windows.UTF16PtrToString(entries[i].Name)
+		if IsNonAdminDiskShare(name, entries[i].Type) {
 			return true
 		}
 	}
 	return false
 }
 
+// isSMBFirewallAllowedCached caches the Windows Firewall COM evaluation for 60s
+// so hot-path heartbeats and power-event broadcasts stay fast and leak-free.
+func isSMBFirewallAllowedCached() bool {
+	now := time.Now()
+	smbFWCacheMu.Lock()
+	if now.Before(smbFWCacheUntil) {
+		val := smbFWCacheVal
+		smbFWCacheMu.Unlock()
+		return val
+	}
+	smbFWCacheMu.Unlock()
+
+	val := isSMBFirewallAllowed()
+
+	smbFWCacheMu.Lock()
+	smbFWCacheVal = val
+	smbFWCacheUntil = time.Now().Add(smbFWCacheTTL)
+	smbFWCacheMu.Unlock()
+	return val
+}
+
 // isSMBFirewallAllowed queries Windows Firewall COM policy (HNetCfg.FwPolicy2)
-// to verify inbound TCP port 445 is allowed on an active Private or Domain profile.
+// with proper COM VARIANT cleanup and System/LanmanServer + Block-rule evaluation.
 func isSMBFirewallAllowed() bool {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED); err != nil {
-		oleErr, ok := err.(*ole.OleError)
-		if !ok || (oleErr.Code() != 1 && oleErr.Code() != 0x80010106) {
-			return false
-		}
-	} else {
+	err := ole.CoInitializeEx(0, ole.COINIT_MULTITHREADED)
+	if err == nil {
 		defer ole.CoUninitialize()
+	} else if oleErr, ok := err.(*ole.OleError); ok && oleErr.Code() == 1 {
+		// S_FALSE (1) still increments COM init refcount and must be paired with CoUninitialize
+		defer ole.CoUninitialize()
+	} else if oleErr, ok := err.(*ole.OleError); !ok || oleErr.Code() != 0x80010106 {
+		return false
 	}
 
 	unk, err := oleutil.CreateObject("HNetCfg.FwPolicy2")
@@ -441,8 +472,6 @@ func isSMBFirewallAllowed() bool {
 		profilePrivate = 2
 		actionAllow    = 1
 		dirIn          = 1
-		protoTCP       = 6
-		protoAny       = 256
 	)
 
 	profVar, err := oleutil.GetProperty(policy, "CurrentProfileTypes")
@@ -454,11 +483,9 @@ func isSMBFirewallAllowed() bool {
 
 	lanProfiles := activeProfiles & (profileDomain | profilePrivate)
 	if lanProfiles == 0 {
-		// Host is currently on Public profile only: do not advertise SMB
 		return false
 	}
 
-	// If firewall is disabled on an active Private/Domain profile, inbound SMB is allowed.
 	for _, prof := range []int{profilePrivate, profileDomain} {
 		if (lanProfiles & prof) == 0 {
 			continue
@@ -484,15 +511,14 @@ func isSMBFirewallAllowed() bool {
 		return false
 	}
 
-	allowed := false
+	var rules []FirewallRuleInfo
 	_ = oleutil.ForEach(rulesDisp, func(v *ole.VARIANT) error {
-		if allowed {
-			return nil
-		}
+		defer v.Clear()
 		rule := v.ToIDispatch()
 		if rule == nil {
 			return nil
 		}
+
 		enVar, err := oleutil.GetProperty(rule, "Enabled")
 		if err != nil || enVar == nil {
 			return nil
@@ -513,16 +539,6 @@ func isSMBFirewallAllowed() bool {
 			return nil
 		}
 
-		actVar, err := oleutil.GetProperty(rule, "Action")
-		if err != nil || actVar == nil {
-			return nil
-		}
-		act := int(actVar.Val)
-		_ = actVar.Clear()
-		if act != actionAllow {
-			return nil
-		}
-
 		rpVar, err := oleutil.GetProperty(rule, "Profiles")
 		if err != nil || rpVar == nil {
 			return nil
@@ -539,7 +555,7 @@ func isSMBFirewallAllowed() bool {
 		}
 		proto := int(protoVar.Val)
 		_ = protoVar.Clear()
-		if proto != protoTCP && proto != protoAny {
+		if proto != fwProtoTCP && proto != fwProtoAny {
 			return nil
 		}
 
@@ -549,38 +565,40 @@ func isSMBFirewallAllowed() bool {
 		}
 		lp := lpVar.ToString()
 		_ = lpVar.Clear()
-		if portListMatches(lp, 445) {
-			allowed = true
+		if !portListMatches(lp, 445) {
+			return nil
 		}
+
+		actVar, err := oleutil.GetProperty(rule, "Action")
+		if err != nil || actVar == nil {
+			return nil
+		}
+		act := int(actVar.Val)
+		_ = actVar.Clear()
+
+		var appName, svcName string
+		if appVar, err := oleutil.GetProperty(rule, "ApplicationName"); err == nil && appVar != nil {
+			appName = appVar.ToString()
+			_ = appVar.Clear()
+		}
+		if svcVar, err := oleutil.GetProperty(rule, "ServiceName"); err == nil && svcVar != nil {
+			svcName = svcVar.ToString()
+			_ = svcVar.Clear()
+		}
+
+		rules = append(rules, FirewallRuleInfo{
+			Enabled:         true,
+			DirectionIn:     true,
+			Allow:           act == actionAllow,
+			Profiles:        rp,
+			Protocol:        proto,
+			LocalPorts:      lp,
+			ApplicationName: appName,
+			ServiceName:     svcName,
+		})
 		return nil
 	})
-	return allowed
-}
-
-func portListMatches(spec string, target int) bool {
-	s := strings.TrimSpace(spec)
-	if s == "*" {
-		return true
-	}
-	for _, token := range strings.Split(s, ",") {
-		t := strings.TrimSpace(token)
-		if t == "" {
-			continue
-		}
-		if strings.Contains(t, "-") {
-			parts := strings.SplitN(t, "-", 2)
-			lo, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
-			hi, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
-			if err1 == nil && err2 == nil && target >= lo && target <= hi {
-				return true
-			}
-			continue
-		}
-		if p, err := strconv.Atoi(t); err == nil && p == target {
-			return true
-		}
-	}
-	return false
+	return EvaluateSMBFirewallRules(rules, lanProfiles)
 }
 
 func detectLocalServices() []string {
@@ -597,7 +615,7 @@ func detectLocalServices() []string {
 	if has445 {
 		smbShare = hasNonAdminSMBShare()
 		if smbShare {
-			smbFW = isSMBFirewallAllowed()
+			smbFW = isSMBFirewallAllowedCached()
 		}
 	}
 	return FilterServices(ports, smbShare, smbFW)

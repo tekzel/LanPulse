@@ -115,26 +115,24 @@ func (c *Cache) Get(triggerRefresh bool, onUpdated func(Status)) Status {
 	c.mu.Lock()
 	current := c.status
 
-	if c.hasChecked {
-		liveRbt := c.rebootFn()
-		if liveRbt != current.RebootRequired {
-			summary := current.UpdatesSummary
-			if !liveRbt {
-				summary = strings.ReplaceAll(summary, " · Reboot required", "")
-				if current.UpdatesAvailable == 0 {
-					summary = ""
-				}
-			} else {
-				if current.UpdatesAvailable > 0 && !strings.Contains(summary, "Reboot required") {
-					summary = summary + " · Reboot required"
-				} else if summary == "" {
-					summary = "Reboot required to finish applying updates"
-				}
+	liveRbt := c.rebootFn()
+	if liveRbt != current.RebootRequired {
+		summary := current.UpdatesSummary
+		if !liveRbt {
+			summary = strings.ReplaceAll(summary, " · Reboot required", "")
+			if current.UpdatesAvailable == 0 {
+				summary = ""
 			}
-			current.RebootRequired = liveRbt
-			current.UpdatesSummary = summary
-			c.status = current
+		} else {
+			if current.UpdatesAvailable > 0 && !strings.Contains(summary, "Reboot required") {
+				summary = summary + " · Reboot required"
+			} else if summary == "" {
+				summary = "Reboot required to finish applying updates"
+			}
 		}
+		current.RebootRequired = liveRbt
+		current.UpdatesSummary = summary
+		c.status = current
 	}
 
 	needRefresh := !c.hasChecked || now.Sub(c.lastChecked) >= c.ttl

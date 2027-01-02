@@ -26,27 +26,58 @@ const (
 	wmUpdFinished = wmApp + 41
 )
 
+var (
+	updateClassOnce sync.Once
+	updateClassName = utf16Ptr("LanPulseUpdateDialog")
+	activeUpdateDlg *updateDialog
+)
+
+func updateClassWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+	if activeUpdateDlg != nil {
+		return activeUpdateDlg.wndProc(hwnd, msg, wParam, lParam)
+	}
+	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func registerUpdateClass() {
+	updateClassOnce.Do(func() {
+		cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
+		wc := wndClassExW{
+			Size:       uint32(unsafe.Sizeof(wndClassExW{})),
+			WndProc:    syscall.NewCallback(updateClassWndProc),
+			Instance:   getModuleHandle(),
+			Cursor:     windows.Handle(cursor),
+			Background: 0, // painted dynamically in WM_PAINT
+			ClassName:  updateClassName,
+		}
+		_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	})
+}
+
 type updateDialog struct {
-	app          *trayApp
-	info         updater.UpdateInfo
-	hwnd         windows.Handle
-	dpi          int32
-	bgBrush      windows.Handle
-	fontTitle    windows.Handle
-	fontBody     windows.Handle
-	fontBold     windows.Handle
-	btnInstall   windows.Handle
-	btnSkip      windows.Handle
-	btnLater     windows.Handle
-	mu           sync.Mutex
-	statusLine   string
-	busy         bool
-	errMsg       string
-	succeeded    bool
-	closed       bool
+	app        *trayApp
+	info       updater.UpdateInfo
+	hwnd       windows.Handle
+	dpi        int32
+	bgBrush    windows.Handle
+	fontTitle  windows.Handle
+	fontBody   windows.Handle
+	fontBold   windows.Handle
+	btnInstall windows.Handle
+	btnSkip    windows.Handle
+	btnLater   windows.Handle
+	mu         sync.Mutex
+	statusLine string
+	busy       bool
+	errMsg     string
+	succeeded  bool
+	closed     bool
 }
 
 func openUpdateDialog(app *trayApp, info updater.UpdateInfo) {
+	registerUpdateClass()
+
 	dlg := &updateDialog{
 		app:        app,
 		info:       info,
@@ -58,7 +89,9 @@ func openUpdateDialog(app *trayApp, info updater.UpdateInfo) {
 	dlg.fontBody = createSegoeFont(9, false, dlg.dpi)
 	dlg.fontBold = createSegoeFont(9, true, dlg.dpi)
 
+	activeUpdateDlg = dlg
 	defer func() {
+		activeUpdateDlg = nil
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.bgBrush))
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.fontTitle))
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.fontBody))
@@ -66,23 +99,11 @@ func openUpdateDialog(app *trayApp, info updater.UpdateInfo) {
 	}()
 
 	hInst := getModuleHandle()
-	className := utf16Ptr("LanPulseUpdateDialog")
-	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
-	wc := wndClassExW{
-		Size:       uint32(unsafe.Sizeof(wndClassExW{})),
-		WndProc:    syscall.NewCallback(dlg.wndProc),
-		Instance:   hInst,
-		Cursor:     windows.Handle(cursor),
-		Background: dlg.bgBrush,
-		ClassName:  className,
-	}
-	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-
 	w := scaleDPI(460, dlg.dpi)
 	h := scaleDPI(240, dlg.dpi)
 	hwndRaw, _, _ := procCreateWindowExW.Call(
 		wsExDlgModalFrame,
-		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(updateClassName)),
 		uintptr(unsafe.Pointer(utf16Ptr("LanPulse Update Available"))),
 		wsOverlapped|wsCaption|wsSysMenu|wsClipChildren,
 		100, 100, uintptr(w), uintptr(h),
@@ -116,7 +137,12 @@ func openUpdateDialog(app *trayApp, info updater.UpdateInfo) {
 	var m msgStruct
 	for !dlg.closed {
 		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
+		if int32(r) == 0 {
+			_, _, _ = procDestroyWindow.Call(uintptr(dlg.hwnd))
+			_, _, _ = procPostQuitMessage.Call(m.WParam)
+			break
+		}
+		if int32(r) < 0 {
 			break
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
@@ -127,7 +153,9 @@ func openUpdateDialog(app *trayApp, info updater.UpdateInfo) {
 	_, _, _ = procSetForegroundWindow.Call(uintptr(app.win.hwnd))
 
 	if dlg.succeeded {
-		// Relaunch updated tray in original non-elevated user session, then exit this process.
+		// Release single-instance mutex and remove old tray icon BEFORE spawning the updated
+		// non-elevated tray process so the new instance never hits ERROR_ALREADY_EXISTS (C3).
+		app.releaseSingleInstance()
 		if exePath, err := os.Executable(); err == nil {
 			cmd := exec.Command(exePath, "--tray", "--minimized")
 			_ = cmd.Start()
@@ -214,6 +242,9 @@ func (d *updateDialog) paint(hdc windows.Handle) {
 
 func (d *updateDialog) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case wmEraseBkgnd:
+		return 1
+
 	case wmPaint:
 		var ps paintStruct
 		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
@@ -255,6 +286,9 @@ func (d *updateDialog) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam u
 		}
 
 	case wmCommand:
+		if (wParam >> 16) != 0 {
+			return 0
+		}
 		switch uint32(wParam & 0xFFFF) {
 		case updBtnInstall:
 			d.startInstall()

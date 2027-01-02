@@ -5,6 +5,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -15,27 +16,58 @@ import (
 )
 
 const (
-	setTabGeneral      = 3001
-	setTabPairing      = 3002
-	setTabNotify       = 3003
-	setChkAutostart    = 3010
-	setChkAutoUpdate   = 3011
-	setBtnCheckNow     = 3012
-	setEditPassword    = 3020
-	setBtnShowPw       = 3021
-	setBtnDerive       = 3022
-	setBtnDeriveApply  = 3023
-	setEditSecret      = 3024
-	setBtnShowKey      = 3025
-	setBtnGenKey       = 3026
-	setBtnCopyKey      = 3027
-	setBtnApplyKey     = 3028
-	setChkNotify       = 3030
-	setChkSleepToast   = 3031
-	setChkSleepPopup   = 3032
-	setBtnSave         = 3090
-	setBtnCancel       = 3091
+	setTabGeneral     = 3001
+	setTabPairing     = 3002
+	setTabNotify      = 3003
+	setChkAutostart   = 3010
+	setChkAutoUpdate  = 3011
+	setBtnCheckNow    = 3012
+	setEditPassword   = 3020
+	setBtnShowPw      = 3021
+	setBtnDerive      = 3022
+	setBtnDeriveApply = 3023
+	setEditSecret     = 3024
+	setBtnShowKey     = 3025
+	setBtnGenKey      = 3026
+	setBtnCopyKey     = 3027
+	setBtnApplyKey    = 3028
+	setChkNotify      = 3030
+	setChkSleepToast  = 3031
+	setChkSleepPopup  = 3032
+	setBtnSave        = 3090
+	setBtnCancel      = 3091
+
+	wmSetApplyDone = wmApp + 50
 )
+
+var (
+	settingsClassOnce sync.Once
+	settingsClassName = utf16Ptr("LanPulseSettingsDialog")
+	activeSettingsDlg *settingsDialog
+)
+
+func settingsClassWndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
+	if activeSettingsDlg != nil {
+		return activeSettingsDlg.wndProc(hwnd, msg, wParam, lParam)
+	}
+	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(msg), wParam, lParam)
+	return ret
+}
+
+func registerSettingsClass() {
+	settingsClassOnce.Do(func() {
+		cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
+		wc := wndClassExW{
+			Size:       uint32(unsafe.Sizeof(wndClassExW{})),
+			WndProc:    syscall.NewCallback(settingsClassWndProc),
+			Instance:   getModuleHandle(),
+			Cursor:     windows.Handle(cursor),
+			Background: 0, // painted dynamically via WM_PAINT
+			ClassName:  settingsClassName,
+		}
+		_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	})
+}
 
 type settingsDialog struct {
 	app           *trayApp
@@ -52,6 +84,10 @@ type settingsDialog struct {
 	showKey       bool
 	pairingStatus string
 
+	applyMu   sync.Mutex
+	applyBusy bool
+	applyErr  error
+
 	btnTabGen, btnTabPair, btnTabNotif windows.Handle
 	chkAutostart, chkAutoUpdate        windows.Handle
 	btnCheckNow                        windows.Handle
@@ -67,6 +103,8 @@ type settingsDialog struct {
 }
 
 func openSettingsDialog(app *trayApp) {
+	registerSettingsClass()
+
 	dlg := &settingsDialog{
 		app:           app,
 		dpi:           app.win.dpi,
@@ -80,7 +118,9 @@ func openSettingsDialog(app *trayApp) {
 	dlg.fontBold = createSegoeFont(9, true, dlg.dpi)
 	dlg.fontSmall = createSegoeFont(8, false, dlg.dpi)
 
+	activeSettingsDlg = dlg
 	defer func() {
+		activeSettingsDlg = nil
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.bgBrush))
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.cardBrush))
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.inputBrush))
@@ -89,28 +129,15 @@ func openSettingsDialog(app *trayApp) {
 		_, _, _ = procDeleteObject.Call(uintptr(dlg.fontSmall))
 	}()
 
-	hInst := getModuleHandle()
-	className := utf16Ptr("LanPulseSettingsDialog")
-	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
-	wc := wndClassExW{
-		Size:       uint32(unsafe.Sizeof(wndClassExW{})),
-		WndProc:    syscall.NewCallback(dlg.wndProc),
-		Instance:   hInst,
-		Cursor:     windows.Handle(cursor),
-		Background: dlg.bgBrush,
-		ClassName:  className,
-	}
-	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-
 	w := scaleDPI(520, dlg.dpi)
 	h := scaleDPI(420, dlg.dpi)
 	hwndRaw, _, _ := procCreateWindowExW.Call(
 		wsExDlgModalFrame,
-		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(settingsClassName)),
 		uintptr(unsafe.Pointer(utf16Ptr("LanPulse Settings"))),
 		wsOverlapped|wsCaption|wsSysMenu|wsClipChildren,
 		100, 100, uintptr(w), uintptr(h),
-		uintptr(app.win.hwnd), 0, uintptr(hInst), 0,
+		uintptr(app.win.hwnd), 0, uintptr(getModuleHandle()), 0,
 	)
 	if hwndRaw == 0 {
 		return
@@ -129,7 +156,13 @@ func openSettingsDialog(app *trayApp) {
 	var m msgStruct
 	for !dlg.closed {
 		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
+		if int32(r) == 0 {
+			// Propagate WM_QUIT to outer app message loop instead of swallowing it.
+			_, _, _ = procDestroyWindow.Call(uintptr(dlg.hwnd))
+			_, _, _ = procPostQuitMessage.Call(m.WParam)
+			break
+		}
+		if int32(r) < 0 {
 			break
 		}
 		handled, _, _ := procIsDialogMessageW.Call(uintptr(dlg.hwnd), uintptr(unsafe.Pointer(&m)))
@@ -187,17 +220,14 @@ func (d *settingsDialog) makeEdit(id uintptr, x, y, w, h int32, masked bool, ini
 func (d *settingsDialog) buildControls() {
 	cfg := d.app.cfg
 
-	// Top tab bar buttons
 	d.btnTabGen = d.makeBtn(setTabGeneral, "General & Updates", 16, 12, 148, 30)
 	d.btnTabPair = d.makeBtn(setTabPairing, "Pairing & Security", 172, 12, 152, 30)
 	d.btnTabNotif = d.makeBtn(setTabNotify, "Notifications", 332, 12, 120, 30)
 
-	// Tab 0: General & Updates
 	d.chkAutostart = d.makeCheck(setChkAutostart, "Start LanPulse minimized on login (this user)", 24, 68, 440, 24, cfg.Autostart)
 	d.chkAutoUpdate = d.makeCheck(setChkAutoUpdate, "Automatically check GitHub Releases for updates", 24, 102, 440, 24, cfg.CheckUpdatesEnabled)
 	d.btnCheckNow = d.makeBtn(setBtnCheckNow, "Check Now", 140, 146, 110, 28)
 
-	// Tab 1: Pairing & Security
 	d.editPw = d.makeEdit(setEditPassword, 24, 106, 370, 26, true, "")
 	d.btnShowPw = d.makeBtn(setBtnShowPw, "Show", 402, 105, 76, 28)
 	d.btnDerive = d.makeBtn(setBtnDerive, "Derive Key", 24, 140, 100, 28)
@@ -210,12 +240,10 @@ func (d *settingsDialog) buildControls() {
 	d.btnCopyKey = d.makeBtn(setBtnCopyKey, "Copy Key", 188, 246, 92, 28)
 	d.btnApplyKey = d.makeBtn(setBtnApplyKey, "Apply to Service…", 288, 246, 140, 28)
 
-	// Tab 2: Notifications
 	d.chkNotify = d.makeCheck(setChkNotify, "Enable Windows tray notifications", 24, 68, 440, 24, cfg.NotifyEnabled)
 	d.chkSleepToast = d.makeCheck(setChkSleepToast, "Urgent notification when remote Sleep countdown starts", 24, 102, 440, 24, cfg.NotifyOnSleepWarning)
 	d.chkSleepPopup = d.makeCheck(setChkSleepPopup, "Pop up Client Status window with Cancel Sleep banner", 24, 136, 440, 24, cfg.PopupOnSleepWarning)
 
-	// Footer buttons
 	d.btnSave = d.makeBtn(setBtnSave, "Save", 312, 338, 86, 30)
 	d.btnCancel = d.makeBtn(setBtnCancel, "Cancel", 406, 338, 86, 30)
 }
@@ -262,6 +290,13 @@ func (d *settingsDialog) saveAndClose() {
 }
 
 func (d *settingsDialog) applyKeyToService(key string) {
+	d.applyMu.Lock()
+	if d.applyBusy {
+		d.applyMu.Unlock()
+		return
+	}
+	d.applyMu.Unlock()
+
 	cleaned := strings.TrimSpace(key)
 	if cleaned == "" {
 		showMessageBox(d.hwnd, "LanPulse Pairing", "Cluster key cannot be empty.", mbOK|mbIconWarning)
@@ -271,13 +306,26 @@ func (d *settingsDialog) applyKeyToService(key string) {
 		showMessageBox(d.hwnd, "LanPulse Pairing", "Key elevation helper is not configured.", mbOK|mbIconError)
 		return
 	}
-	if err := d.app.opts.ApplyKeyElevated(cleaned); err != nil {
-		showMessageBox(d.hwnd, "LanPulse Pairing", fmt.Sprintf("Could not apply key to LanPulseAgent service:\n%v", err), mbOK|mbIconError)
-		return
-	}
-	d.pairingStatus = "Key applied to LanPulseAgent service and reloaded."
-	d.app.win.setStatusMessage("Pairing key updated on LanPulseAgent.")
+
+	d.applyMu.Lock()
+	d.applyBusy = true
+	d.applyErr = nil
+	d.applyMu.Unlock()
+
+	d.pairingStatus = "Waiting for administrator approval…"
+	_, _, _ = procEnableWindow.Call(uintptr(d.btnApplyKey), 0)
+	_, _, _ = procEnableWindow.Call(uintptr(d.btnDeriveApply), 0)
 	_, _, _ = procInvalidateRect.Call(uintptr(d.hwnd), 0, 1)
+
+	hwnd := d.hwnd
+	go func() {
+		err := d.app.opts.ApplyKeyElevated(cleaned)
+		d.applyMu.Lock()
+		d.applyErr = err
+		d.applyBusy = false
+		d.applyMu.Unlock()
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmSetApplyDone, 0, 0)
+	}()
 }
 
 func (d *settingsDialog) paint(hdc windows.Handle) {
@@ -285,7 +333,6 @@ func (d *settingsDialog) paint(hdc windows.Handle) {
 	_, _, _ = procGetClientRect.Call(uintptr(d.hwnd), uintptr(unsafe.Pointer(&cr)))
 	_, _, _ = procFillRect.Call(uintptr(hdc), uintptr(unsafe.Pointer(&cr)), uintptr(d.bgBrush))
 
-	// Panel card behind active tab content
 	rPanel := rect{Left: d.s(14), Top: d.s(50), Right: cr.Right - d.s(14), Bottom: d.s(326)}
 	fillRoundedCard(hdc, rPanel, d.s(10), colCard, colBorder)
 
@@ -314,12 +361,32 @@ func (d *settingsDialog) paint(hdc windows.Handle) {
 
 func (d *settingsDialog) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
+	case wmEraseBkgnd:
+		return 1
+
 	case wmPaint:
 		var ps paintStruct
 		hdc, _, _ := procBeginPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
 		if hdc != 0 {
 			d.paint(windows.Handle(hdc))
 			_, _, _ = procEndPaint.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+		}
+		return 0
+
+	case wmSetApplyDone:
+		_, _, _ = procEnableWindow.Call(uintptr(d.btnApplyKey), 1)
+		_, _, _ = procEnableWindow.Call(uintptr(d.btnDeriveApply), 1)
+		d.applyMu.Lock()
+		err := d.applyErr
+		d.applyMu.Unlock()
+		if err != nil {
+			d.pairingStatus = "Key update failed or cancelled."
+			_, _, _ = procInvalidateRect.Call(uintptr(hwnd), 0, 1)
+			showMessageBox(hwnd, "LanPulse Pairing", fmt.Sprintf("Could not apply key to LanPulseAgent service:\n%v", err), mbOK|mbIconError)
+		} else {
+			d.pairingStatus = "Key applied to LanPulseAgent service and reloaded."
+			d.app.win.setStatusMessage("Pairing key updated on LanPulseAgent.")
+			_, _, _ = procInvalidateRect.Call(uintptr(hwnd), 0, 1)
 		}
 		return 0
 
@@ -359,6 +426,9 @@ func (d *settingsDialog) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam
 		}
 
 	case wmCommand:
+		if (wParam >> 16) != 0 {
+			return 0
+		}
 		id := uint32(wParam & 0xFFFF)
 		switch id {
 		case setTabGeneral:
@@ -435,8 +505,13 @@ func (d *settingsDialog) wndProc(hwnd windows.Handle, msg uint32, wParam, lParam
 		return 0
 
 	case wmClose:
-		d.closed = true
-		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
+		d.applyMu.Lock()
+		busy := d.applyBusy
+		d.applyMu.Unlock()
+		if !busy {
+			d.closed = true
+			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
+		}
 		return 0
 	}
 

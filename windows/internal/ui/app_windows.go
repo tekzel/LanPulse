@@ -65,14 +65,17 @@ type updateCheckEvent struct {
 }
 
 type trayApp struct {
-	opts          RunOptions
-	cfg           config.Config
-	ipcClient     *ipc.Client
-	win           *statusWindow
-	tray          *trayController
-	msgShowWindow uint32
-	msgQuitApp    uint32
-	quitting      bool
+	opts              RunOptions
+	cfg               config.Config
+	ipcClient         *ipc.Client
+	win               *statusWindow
+	tray              *trayController
+	mutexHandle       windows.Handle
+	msgShowWindow     uint32
+	msgQuitApp        uint32
+	msgTaskbarCreated uint32
+	modalOpen         bool
+	quitting          bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -115,9 +118,6 @@ func RunTrayApp(opts RunOptions) error {
 		}
 		return nil
 	}
-	if mutexHandle != 0 {
-		defer windows.CloseHandle(mutexHandle)
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -138,16 +138,19 @@ func RunTrayApp(opts RunOptions) error {
 	}
 
 	app := &trayApp{
-		opts:          opts,
-		cfg:           config.Load(opts.ConfigPath),
-		ipcClient:     ipc.NewClient(opts.PipeName),
-		msgShowWindow: registerMsg("LanPulseShowWindow"),
-		msgQuitApp:    registerMsg("LanPulseQuitApp"),
-		ctx:           ctx,
-		cancel:        cancel,
-		snap:          initialSnap,
-		prevState:     "awake",
+		opts:              opts,
+		cfg:               config.Load(opts.ConfigPath),
+		ipcClient:         ipc.NewClient(opts.PipeName),
+		mutexHandle:       mutexHandle,
+		msgShowWindow:     registerMsg("LanPulseShowWindow"),
+		msgQuitApp:        registerMsg("LanPulseQuitApp"),
+		msgTaskbarCreated: registerMsg("TaskbarCreated"),
+		ctx:               ctx,
+		cancel:            cancel,
+		snap:              initialSnap,
+		prevState:         "awake",
 	}
+	defer app.releaseSingleInstance()
 
 	win, err := newStatusWindow(app)
 	if err != nil {
@@ -384,8 +387,12 @@ func (a *trayApp) handleUpdateCheckEvent() {
 }
 
 func (a *trayApp) openSettings() {
+	if a.modalOpen {
+		return
+	}
+	a.modalOpen = true
 	openSettingsDialog(a)
-	// Refresh pairing status if secret changed while service was stopped
+	a.modalOpen = false
 	snap := a.currentSnapshot()
 	if !snap.ServiceActive {
 		a.mu.Lock()
@@ -398,18 +405,33 @@ func (a *trayApp) openSettings() {
 }
 
 func (a *trayApp) openUpdateDialog() {
+	if a.modalOpen {
+		return
+	}
 	info := a.currentPendingUpdate()
 	if info == nil {
 		a.checkForUpdates(true)
 		return
 	}
+	a.modalOpen = true
 	a.win.showAndFocus(false)
 	openUpdateDialog(a, *info)
+	a.modalOpen = false
+}
+
+func (a *trayApp) releaseSingleInstance() {
+	if a.tray != nil {
+		a.tray.remove()
+	}
+	if a.mutexHandle != 0 {
+		_ = windows.CloseHandle(a.mutexHandle)
+		a.mutexHandle = 0
+	}
 }
 
 func (a *trayApp) quit() {
 	a.quitting = true
 	a.cancel()
-	a.tray.remove()
+	a.releaseSingleInstance()
 	_, _, _ = procDestroyWindow.Call(uintptr(a.win.hwnd))
 }

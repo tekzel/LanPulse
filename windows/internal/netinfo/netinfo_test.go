@@ -90,3 +90,68 @@ func TestIsVirtualAdapter(t *testing.T) {
 		t.Error("expected physical Intel Ethernet adapter to be non-virtual")
 	}
 }
+
+func TestSortInterfacesThreeTierPriority(t *testing.T) {
+	ifaces := []NetInterface{
+		{Name: "DockerNAT", IP: "172.17.0.1", IsWired: false, IsVirtual: true},
+		{Name: "Tailscale", IP: "100.64.0.1", IsWired: false, IsVirtual: true},
+		{Name: "Wi-Fi", IP: "192.168.1.55", IsWired: false, IsVirtual: false},
+	}
+	sortInterfaces(ifaces)
+	if ifaces[0].Name != "Wi-Fi" {
+		t.Fatalf("expected physical Wi-Fi ahead of virtual adapters, got %q (%+v)", ifaces[0].Name, ifaces)
+	}
+
+	ifaces = append(ifaces, NetInterface{Name: "Ethernet 2", IP: "192.168.1.10", IsWired: true, IsVirtual: false})
+	sortInterfaces(ifaces)
+	if ifaces[0].Name != "Ethernet 2" || ifaces[1].Name != "Wi-Fi" {
+		t.Fatalf("expected wired > wifi > virtual, got %+v", ifaces)
+	}
+}
+
+func TestEvaluateSMBFirewallRules(t *testing.T) {
+	// Unrelated app rule with LocalPorts="*" MUST NOT count as SMB allowed (C2)
+	chromeRule := FirewallRuleInfo{
+		Enabled: true, DirectionIn: true, Allow: true,
+		Profiles: 2, Protocol: 6, LocalPorts: "*",
+		ApplicationName: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+	}
+	if EvaluateSMBFirewallRules([]FirewallRuleInfo{chromeRule}, 2) {
+		t.Fatal("unrelated app rule with LocalPorts=* must NOT match SMB")
+	}
+
+	// Genuine System/LanmanServer port 445 Allow rule MUST match
+	smbAllow := FirewallRuleInfo{
+		Enabled: true, DirectionIn: true, Allow: true,
+		Profiles: 2, Protocol: 6, LocalPorts: "445",
+		ApplicationName: "System",
+		ServiceName:     "LanmanServer",
+	}
+	if !EvaluateSMBFirewallRules([]FirewallRuleInfo{chromeRule, smbAllow}, 2) {
+		t.Fatal("expected System/LanmanServer TCP 445 allow rule to match SMB")
+	}
+
+	// Explicit Block rule overrides Allow rule
+	smbBlock := FirewallRuleInfo{
+		Enabled: true, DirectionIn: true, Allow: false,
+		Profiles: 2, Protocol: 6, LocalPorts: "445",
+	}
+	if EvaluateSMBFirewallRules([]FirewallRuleInfo{smbAllow, smbBlock}, 2) {
+		t.Fatal("explicit inbound block rule on port 445 must override allow rule")
+	}
+}
+
+func TestEvaluateWoLRegistry(t *testing.T) {
+	// PnPCapabilities 0x110 (wake disabled bit 0x10 set alongside magic-only 0x100) MUST return false (I8)
+	if EvaluateWoLRegistry(true, 0x110, "1") {
+		t.Fatal("expected PnPCapabilities=0x110 to disable WoL even if *WakeOnMagicPacket=1")
+	}
+	// PnPCapabilities 0x100 (magic packet only, wake enabled) with *WakeOnMagicPacket=1 -> true
+	if !EvaluateWoLRegistry(true, 0x100, "1") {
+		t.Fatal("expected PnPCapabilities=0x100 with *WakeOnMagicPacket=1 to report WoL enabled")
+	}
+	// No PnPCapabilities + *WakeOnMagicPacket=0 -> false
+	if EvaluateWoLRegistry(false, 0, "0") {
+		t.Fatal("expected *WakeOnMagicPacket=0 to report WoL disabled")
+	}
+}

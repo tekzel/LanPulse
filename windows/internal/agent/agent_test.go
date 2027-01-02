@@ -360,3 +360,68 @@ func TestAgentReloadSecret(t *testing.T) {
 		t.Fatalf("expected new secret-two accepted after reload, got %+v", r)
 	}
 }
+
+func TestAgentUpdatesCacheRefreshesOnHeartbeatTick(t *testing.T) {
+	var probeCalls int
+	var mu sync.Mutex
+	updCache := updates.NewCache(func() updates.Status {
+		mu.Lock()
+		probeCalls++
+		n := probeCalls
+		mu.Unlock()
+		return updates.Status{UpdatesAvailable: n}
+	}, func() bool { return false }, 25*time.Millisecond)
+
+	secret := "tick-secret"
+	ag := New(Options{
+		SecretOverride:    &secret,
+		UDPPort:           47999,
+		TCPPort:           0,
+		BindIP:            "127.0.0.1",
+		HeartbeatInterval: 40 * time.Millisecond,
+		BroadcastAddrs:    []string{"127.0.0.1"},
+		HostProvider:      testHostProvider(),
+		PowerBackend:      newFakePowerBackend(),
+		UpdatesCache:      updCache,
+		DisableTCP:        true,
+	})
+	if err := ag.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer ag.Stop()
+
+	time.Sleep(160 * time.Millisecond)
+	mu.Lock()
+	calls := probeCalls
+	mu.Unlock()
+	if calls < 2 {
+		t.Fatalf("expected updatesCache to refresh on heartbeat ticks after TTL, got %d probe call(s)", calls)
+	}
+}
+
+func TestAgentCancelPendingPowerStaleGeneration(t *testing.T) {
+	secret := "gen-secret"
+	pwr := newFakePowerBackend()
+	ag := New(Options{
+		SecretOverride: &secret,
+		HostProvider:   testHostProvider(),
+		PowerBackend:   pwr,
+		DisableUDP:     true,
+		DisableTCP:     true,
+	})
+
+	// Schedule delayed suspend, record current generation, cancel it, then simulate a late-firing timer callback
+	ag.schedulePowerAction("suspend", 30, "Altair")
+	ag.powerMu.Lock()
+	staleGen := ag.pendingGen
+	ag.powerMu.Unlock()
+
+	ag.CancelPendingPower()
+	ag.executeScheduledPower("suspend", staleGen)
+
+	select {
+	case act := <-pwr.ch:
+		t.Fatalf("stale generation callback must NOT execute power action %q after cancel", act)
+	case <-time.After(50 * time.Millisecond):
+	}
+}

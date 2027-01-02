@@ -101,8 +101,47 @@ LanPulse uses **Semantic Versioning (`MAJOR.MINOR.PATCH`)** starting at **`v0.1.
   git push origin main && git push origin v0.2.0
   ```
 
+## Windows Client (Native `.exe`)
+
+LanPulse includes a zero-dependency native Windows client (`windows/`, written in pure Go for `amd64` and `arm64`) with full Linux `--client` parity:
+
+- **Background Windows Service (`LanPulseAgent`):** Runs at boot (including at the Windows lock/login screen), broadcasts signed UDP `:47555` heartbeats & pre-sleep/pre-shutdown announcements, handles HMAC-SHA256 TCP `:47557` power commands (cancellable remote Sleep, Hibernate, and strictly graceful Reboot/Shutdown), reports cached Windows Update & Reboot Required status (`[UPD]` / `[RBT]`), and advertises SSH/RDP/SMB/VNC services (gating SMB on real non-admin shares + firewall).
+- **Dark-Themed Native System Tray Companion:** Same `#0f172a` / `#38bdf8` pulse tray icon (with amber countdown dot), Status window, urgent **Cancel Sleep** popup + Windows notification, password-seeded pairing Settings dialog, and one-click SHA-256 verified self-updater from GitHub Releases.
+- **Scoped Windows Firewall Rules:** Opens `UDP 47555`, `TCP 47557`, and `ICMPv4-In` (ping fallback) strictly on **Private & Domain** network profiles (never Public Wi-Fi).
+
+### One-Line Windows Install (PowerShell)
+
+Interactive wizard (requests UAC elevation, downloads & verifies the matching `amd64`/`arm64` binary, configures pairing, firewall, Wake-on-LAN + Fast Startup warning, and optional SSH/RDP/SMB):
+
+```powershell
+irm https://raw.githubusercontent.com/tekzel/LanPulse/main/windows/install.ps1 | iex
+```
+
+Non-interactive example with flags:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tekzel/LanPulse/main/windows/install.ps1))) `
+  -Password "<YOUR_PAIRING_PASSWORD>" -Autostart -EnableWoL -DisableFastStartup -InstallSSH
+```
+
+Uninstall:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/tekzel/LanPulse/main/windows/install.ps1))) -Uninstall
+```
+
+### Building the Windows Binary from Source (Linux or Windows)
+
+```bash
+cd windows
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o lanpulse-windows-amd64.exe ./cmd/lanpulse
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "-H=windowsgui -s -w" -o lanpulse-windows-arm64.exe ./cmd/lanpulse
+```
+
 ## Running Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
+cd windows && go test ./... -v && cd ..
+python3 windows/scripts/interop_test.py
 ```

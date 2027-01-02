@@ -1,0 +1,150 @@
+name: Windows Native Client
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "windows/**"
+      - "lanpulse/protocol.py"
+      - "lanpulse/config.py"
+      - "lanpulse/__init__.py"
+      - ".github/workflows/windows-client.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - "lanpulse/protocol.py"
+      - "lanpulse/config.py"
+      - "lanpulse/__init__.py"
+      - ".github/workflows/windows-client.yml"
+  workflow_dispatch:
+
+jobs:
+  linux-test-and-interop:
+    name: Linux Tests, Go↔Python Interop & Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: windows/go.sum
+
+      - name: Run Linux LanPulse Python test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-pyqt5 libegl1 >/dev/null
+          /usr/bin/python3 -m unittest discover -s tests -v
+
+      - name: Run Go unit tests
+        working-directory: windows
+        run: go test ./... -v
+
+      - name: Run Go <-> Python wire protocol & RPC interop test
+        run: python3 windows/scripts/interop_test.py
+
+      - name: Verify Windows amd64 & arm64 cross-compilation
+        working-directory: windows
+        run: |
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-H=windowsgui -s -w" -o /tmp/lanpulse-windows-amd64.exe ./cmd/lanpulse
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags "-H=windowsgui -s -w" -o /tmp/lanpulse-windows-arm64.exe ./cmd/lanpulse
+          ls -lh /tmp/lanpulse-windows-*.exe
+
+  windows-test-and-build:
+    name: Windows Native Tests & Build (amd64 + arm64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: windows/go.sum
+
+      - name: Run native Windows Go tests
+        working-directory: windows
+        run: go test ./... -v
+
+      - name: Validate PowerShell installer syntax
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "windows/install.ps1").Path,
+            [ref]$null,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "install.ps1 syntax valid."
+
+      - name: Build Windows amd64 & arm64 binaries and SHA256SUMS.txt
+        shell: pwsh
+        working-directory: windows
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist/lanpulse-windows-amd64.exe ./cmd/lanpulse
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:GOARCH = "arm64"
+          go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist/lanpulse-windows-arm64.exe ./cmd/lanpulse
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $h64 = (Get-FileHash -Path dist/lanpulse-windows-amd64.exe -Algorithm SHA256).Hash.ToLower()
+          $hArm = (Get-FileHash -Path dist/lanpulse-windows-arm64.exe -Algorithm SHA256).Hash.ToLower()
+          @(
+            "$h64  lanpulse-windows-amd64.exe"
+            "$hArm  lanpulse-windows-arm64.exe"
+          ) | Set-Content -Encoding ASCII -Path dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lanpulse-windows-binaries
+          path: |
+            windows/dist/lanpulse-windows-amd64.exe
+            windows/dist/lanpulse-windows-arm64.exe
+            windows/dist/SHA256SUMS.txt
+
+  release:
+    name: Publish Windows Release Assets
+    needs: [linux-test-and-interop, windows-test-and-build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built Windows binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: lanpulse-windows-binaries
+          path: dist
+
+      - name: Attach Windows binaries and SHA256SUMS.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "LanPulse $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" \
+            dist/lanpulse-windows-amd64.exe \
+            dist/lanpulse-windows-arm64.exe \
+            dist/SHA256SUMS.txt \
+            --clobber

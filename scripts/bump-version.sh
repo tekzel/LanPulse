@@ -41,19 +41,32 @@ meta = json.loads(meta_file.read_text(encoding="utf-8"))
 meta["KPlugin"]["Version"] = ver
 meta_file.write_text(json.dumps(meta, indent=4) + "\n", encoding="utf-8")
 
-print(f"Updated version to {ver} in lanpulse/__init__.py and metadata.json")
+win_ver_file = repo / "windows" / "internal" / "version" / "version.go"
+if win_ver_file.is_file():
+    wtext = win_ver_file.read_text(encoding="utf-8")
+    wupdated, wcount = re.subn(
+        r'(\bVersion\s*=\s*")[^"]+(")',
+        rf'\g<1>{ver}\g<2>',
+        wtext,
+        count=1,
+    )
+    if wcount != 1:
+        raise SystemExit("Failed to update Version in windows/internal/version/version.go")
+    win_ver_file.write_text(wupdated, encoding="utf-8")
+
+print(f"Updated version to {ver} in lanpulse/__init__.py, metadata.json, and windows/internal/version/version.go")
 PYEOF
 
 if [ "$DO_TAG" -eq 1 ]; then
     cd "$REPO_DIR"
     python3 -m unittest discover -s tests -v
-    git add lanpulse/__init__.py plasmoid/org.tekzel.lanpulse.widget/metadata.json
+    git add lanpulse/__init__.py plasmoid/org.tekzel.lanpulse.widget/metadata.json windows/internal/version/version.go
     git commit -m "Bump version to v${NEW_VER}"
     git tag -a "v${NEW_VER}" -m "Release v${NEW_VER}"
     echo "Committed and tagged v${NEW_VER}. Run: git push origin main && git push origin v${NEW_VER}"
 else
     echo "Next steps:"
-    echo "  git add lanpulse/__init__.py plasmoid/org.tekzel.lanpulse.widget/metadata.json"
+    echo "  git add lanpulse/__init__.py plasmoid/org.tekzel.lanpulse.widget/metadata.json windows/internal/version/version.go"
     echo "  git commit -m \"Bump version to v${NEW_VER}\""
     echo "  git tag -a v${NEW_VER} -m \"Release v${NEW_VER}\""
     echo "  git push origin main && git push origin v${NEW_VER}"

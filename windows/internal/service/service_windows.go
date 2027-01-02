@@ -39,7 +39,8 @@ type lanPulseService struct {
 }
 
 func (s *lanPulseService) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const acceptedControls = svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPreShutdown | svc.AcceptPowerEvent
+	// Per Microsoft SCM docs, specify AcceptPreShutdown instead of combining with AcceptShutdown.
+	const acceptedControls = svc.AcceptStop | svc.AcceptPreShutdown | svc.AcceptPowerEvent
 
 	changes <- svc.Status{State: svc.StartPending, WaitHint: 5000}
 

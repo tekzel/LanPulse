@@ -9,6 +9,10 @@ import (
 	"github.com/tekzel/LanPulse/windows/internal/ipc"
 )
 
+// ServiceStartNameForLocalSystem must be empty ("") so Win32 CreateServiceW receives
+// lpServiceStartName=NULL, which creates the service under LocalSystem.
+const ServiceStartNameForLocalSystem = ""
+
 // FirewallRule describes an inbound Windows Firewall rule created by LanPulse setup.
 type FirewallRule struct {
 	Name        string

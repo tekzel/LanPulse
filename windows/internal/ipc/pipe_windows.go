@@ -19,7 +19,7 @@ const (
 	pipeRejectRemoteClients = 0x00000008
 	pipeUnlimitedInstances  = 255
 	pipeBufferSize          = 65536
-	pipeSDDL                = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
+	pipeSDDL                = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)"
 )
 
 var (

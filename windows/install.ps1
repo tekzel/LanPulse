@@ -215,12 +215,39 @@ function Download-VerifiedBinary {
     }
 }
 
+function Invoke-LanPulseCLI {
+    param([string[]]$ArgsList)
+    # lanpulse.exe uses the Windows GUI subsystem (-H=windowsgui), so PowerShell's '&' operator
+    # returns immediately without waiting or capturing its real exit code. Start-Process -Wait waits properly.
+    $outTmp = Join-Path $env:TEMP ("lanpulse-out-" + [Guid]::NewGuid().ToString("N") + ".txt")
+    $errTmp = Join-Path $env:TEMP ("lanpulse-err-" + [Guid]::NewGuid().ToString("N") + ".txt")
+    $quoted = ($ArgsList | ForEach-Object {
+        if ($_ -match '\s|"') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
+    try {
+        $proc = Start-Process -FilePath $InstallExe -ArgumentList $quoted -Wait -PassThru `
+            -RedirectStandardOutput $outTmp -RedirectStandardError $errTmp -WindowStyle Hidden
+        if (Test-Path $outTmp) {
+            $outText = (Get-Content -Path $outTmp -Raw -ErrorAction SilentlyContinue)
+            if (-not [string]::IsNullOrWhiteSpace($outText)) { Write-Host $outText.TrimEnd() }
+        }
+        $errText = ""
+        if (Test-Path $errTmp) {
+            $errText = (Get-Content -Path $errTmp -Raw -ErrorAction SilentlyContinue)
+            if (-not [string]::IsNullOrWhiteSpace($errText)) { Write-Host $errText.TrimEnd() -ForegroundColor Yellow }
+        }
+        if ($proc.ExitCode -ne 0) {
+            $detail = if (-not [string]::IsNullOrWhiteSpace($errText)) { ": $($errText.Trim())" } else { "" }
+            throw "lanpulse.exe $($ArgsList[0]) failed with exit code $($proc.ExitCode)$detail"
+        }
+    } finally {
+        Remove-Item -Force -ErrorAction SilentlyContinue $outTmp, $errTmp
+    }
+}
+
 function Invoke-ApplyKey {
     param([string[]]$ArgsList)
-    & $InstallExe apply-key @ArgsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "lanpulse.exe apply-key failed with exit code $LASTEXITCODE"
-    }
+    Invoke-LanPulseCLI (@("apply-key") + $ArgsList)
 }
 
 function Enable-EthernetWoL {
@@ -379,7 +406,7 @@ if ($Uninstall) {
     if (Test-Path $InstallExe) {
         $uArgs = @("uninstall")
         if ($Purge) { $uArgs += "--purge" }
-        & $InstallExe @uArgs
+        Invoke-LanPulseCLI $uArgs
     }
     Start-Sleep -Milliseconds 500
     if (Test-Path $InstallDir) {
@@ -460,10 +487,7 @@ if ($NoAutostart) {
         $installArgs += "--no-autostart"
     }
 }
-& $InstallExe @installArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "lanpulse.exe install failed with exit code $LASTEXITCODE"
-}
+Invoke-LanPulseCLI $installArgs
 
 # 4. Wake-on-LAN & Fast Startup
 $doWoL = $EnableWoL.IsPresent

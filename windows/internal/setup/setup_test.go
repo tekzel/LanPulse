@@ -58,3 +58,11 @@ func TestReadAndCleanupKeyFile(t *testing.T) {
 		t.Fatalf("expected temp file deleted when deleteAfter=true, stat err=%v", err)
 	}
 }
+
+func TestServiceStartNameUsesLocalSystemDefault(t *testing.T) {
+	// Win32 CreateServiceW requires lpServiceStartName=NULL ("") for LocalSystem.
+	// Passing the literal string "LocalSystem" fails with ERROR_INVALID_SERVICE_ACCOUNT (1057).
+	if ServiceStartNameForLocalSystem != "" {
+		t.Fatalf("ServiceStartNameForLocalSystem = %q, must be empty string (NULL for LocalSystem)", ServiceStartNameForLocalSystem)
+	}
+}

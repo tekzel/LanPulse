@@ -175,7 +175,7 @@ func installOrUpdateService(exePath string) error {
 		BinaryPathName:   fmt.Sprintf(`"%s" --service`, exePath),
 		DisplayName:      service.DisplayName,
 		Description:      service.Description,
-		ServiceStartName: "LocalSystem",
+		ServiceStartName: ServiceStartNameForLocalSystem,
 	}
 
 	s, err := m.OpenService(service.ServiceName)
@@ -204,7 +204,20 @@ func installOrUpdateService(exePath string) error {
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("start %s: %w", service.ServiceName, err)
 	}
-	return nil
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := s.Query()
+		if err == nil {
+			if st.State == svc.Running {
+				return nil
+			}
+			if st.State == svc.Stopped {
+				return fmt.Errorf("%s stopped unexpectedly during startup (check %s)", service.ServiceName, config.DefaultLogPath())
+			}
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for %s to enter Running state", service.ServiceName)
 }
 
 func removeService() error {

@@ -141,6 +141,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   PasswordVal: string;
+  PwLines: TArrayOfString;
   TmpPwFile: string;
   InstallArgs: string;
   ExtraArgs: string;
@@ -154,7 +155,9 @@ begin
     begin
       WizardForm.StatusLabel.Caption := 'Deriving and saving LanPulse cluster key...';
       TmpPwFile := ExpandConstant('{tmp}\lanpulse-pairing-pw.tmp');
-      if SaveStringToUTF8File(TmpPwFile, PasswordVal, False) then
+      SetArrayLength(PwLines, 1);
+      PwLines[0] := PasswordVal;
+      if SaveStringsToUTF8File(TmpPwFile, PwLines, False) then
       begin
         try
           if (not Exec(

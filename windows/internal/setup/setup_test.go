@@ -66,3 +66,20 @@ func TestServiceStartNameUsesLocalSystemDefault(t *testing.T) {
 		t.Fatalf("ServiceStartNameForLocalSystem = %q, must be empty string (NULL for LocalSystem)", ServiceStartNameForLocalSystem)
 	}
 }
+
+func TestReadKeyFileStripsUTF8BOM(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "bom-pw.tmp")
+	raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte("pässwörd-123\r\n")...)
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	val, err := ReadKeyFile(tmp, true)
+	if err != nil {
+		t.Fatalf("ReadKeyFile: %v", err)
+	}
+	if val != "pässwörd-123" {
+		t.Fatalf("ReadKeyFile = %q, want %q", val, "pässwörd-123")
+	}
+}
+

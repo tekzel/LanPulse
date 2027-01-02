@@ -109,9 +109,17 @@ LanPulse includes a zero-dependency native Windows client (`windows/`, written i
 - **Dark-Themed Native System Tray Companion:** Same `#0f172a` / `#38bdf8` pulse tray icon (with amber countdown dot), Status window, urgent **Cancel Sleep** popup + Windows notification, password-seeded pairing Settings dialog, and one-click SHA-256 verified self-updater from GitHub Releases.
 - **Scoped Windows Firewall Rules:** Opens `UDP 47555`, `TCP 47557`, and `ICMPv4-In` (ping fallback) strictly on **Private & Domain** network profiles (never Public Wi-Fi).
 
-### One-Line Windows Install (PowerShell)
+### Graphical Windows Installer (Recommended)
 
-Interactive wizard (requests UAC elevation, downloads & verifies the matching `amd64`/`arm64` binary, configures pairing, firewall, Wake-on-LAN + Fast Startup warning, and optional SSH/RDP/SMB):
+Download **`LanPulse-Setup-<version>-amd64.exe`** (or `arm64` for ARM Windows PCs) from [GitHub Releases](https://github.com/tekzel/LanPulse/releases) and double-click to install:
+
+- Handles UAC elevation, in-place upgrades, `LanPulseAgent` service registration, Private/Domain firewall rules, Start Menu shortcut, and **Windows Settings → Installed Apps** uninstallation automatically.
+- Includes optional wizard checkboxes for **Start on login**, **Wake-on-LAN**, **Disable Windows Fast Startup**, **OpenSSH Server**, **Remote Desktop (Pro/Enterprise)**, **SMB File Sharing**, and an optional masked **Pairing Password** screen.
+- Launches the system tray companion automatically in your normal user session when finished.
+
+### Optional PowerShell CLI Install
+
+For scripted or headless deployments:
 
 ```powershell
 irm https://raw.githubusercontent.com/tekzel/LanPulse/main/windows/install.ps1 | iex
@@ -124,7 +132,7 @@ Non-interactive example with flags:
   -Password "<YOUR_PAIRING_PASSWORD>" -Autostart -EnableWoL -DisableFastStartup -InstallSSH
 ```
 
-Uninstall:
+Uninstall (or use **Windows Settings → Installed Apps** if installed via Setup `.exe`):
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/tekzel/LanPulse/main/windows/install.ps1))) -Uninstall

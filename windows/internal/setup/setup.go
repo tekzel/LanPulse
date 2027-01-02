@@ -66,7 +66,7 @@ func ReadKeyFile(path string, deleteAfter bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	val := strings.TrimSpace(string(raw))
+	val := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
 	if val == "" {
 		return "", fmt.Errorf("key file %s is empty", path)
 	}

@@ -85,10 +85,8 @@ func Install(opts InstallOptions) error {
 		fmt.Fprintf(os.Stderr, "Warning: could not create Start Menu shortcut: %v\n", err)
 	}
 
-	if !opts.NoAutostart {
-		if err := setMachineAutostart(exePath, true); err != nil {
-			return fmt.Errorf("configure HKLM Run autostart: %w", err)
-		}
+	if err := setMachineAutostart(exePath, !opts.NoAutostart); err != nil {
+		return fmt.Errorf("configure HKLM Run autostart: %w", err)
 	}
 
 	return nil
@@ -350,6 +348,10 @@ func createAllUsersShortcut(exePath string) error {
 	_, _ = oleutil.PutProperty(sc, "Arguments", "--tray")
 	_, _ = oleutil.PutProperty(sc, "WorkingDirectory", filepath.Dir(exePath))
 	_, _ = oleutil.PutProperty(sc, "Description", "LanPulse Client Status & Wake-on-LAN Companion")
+	icoPath := filepath.Join(filepath.Dir(exePath), "lanpulse.ico")
+	if _, err := os.Stat(icoPath); err == nil {
+		_, _ = oleutil.PutProperty(sc, "IconLocation", icoPath+",0")
+	}
 	_, err = oleutil.CallMethod(sc, "Save")
 	return err
 }

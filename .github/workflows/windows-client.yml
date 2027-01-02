@@ -72,26 +72,37 @@ jobs:
         working-directory: windows
         run: go test ./... -v
 
-      - name: Validate PowerShell installer syntax
+      - name: Validate PowerShell scripts syntax
         shell: pwsh
         run: |
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "windows/install.ps1").Path,
-            [ref]$null,
-            [ref]$errors
-          )
-          if ($errors -and $errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.ToString() }
-            exit 1
+          foreach ($script in @("windows/install.ps1", "windows/installer/configure-extras.ps1")) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $script).Path,
+              [ref]$null,
+              [ref]$errors
+            )
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($script): $($_.ToString())" }
+              exit 1
+            }
+            Write-Host "$script syntax valid."
           }
-          Write-Host "install.ps1 syntax valid."
 
-      - name: Build Windows amd64 & arm64 binaries and SHA256SUMS.txt
+      - name: Build Windows binaries, Inno Setup installers, and SHA256SUMS.txt
         shell: pwsh
         working-directory: windows
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          $verText = Get-Content -Raw -Path internal/version/version.go
+          if ($verText -notmatch 'Version\s*=\s*"([^"]+)"') {
+            throw "Could not extract Version from internal/version/version.go"
+          }
+          $appVer = $Matches[1]
+          Write-Host "Building LanPulse Windows Client v$appVer..."
+
           $env:CGO_ENABLED = "0"
           $env:GOOS = "windows"
 
@@ -103,19 +114,62 @@ jobs:
           go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist/lanpulse-windows-arm64.exe ./cmd/lanpulse
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $h64 = (Get-FileHash -Path dist/lanpulse-windows-amd64.exe -Algorithm SHA256).Hash.ToLower()
-          $hArm = (Get-FileHash -Path dist/lanpulse-windows-arm64.exe -Algorithm SHA256).Hash.ToLower()
-          @(
-            "$h64  lanpulse-windows-amd64.exe"
-            "$hArm  lanpulse-windows-arm64.exe"
-          ) | Set-Content -Encoding ASCII -Path dist/SHA256SUMS.txt
-          Get-Content dist/SHA256SUMS.txt
+          # Generate multi-resolution pulse .ico for Inno Setup & Installed Apps
+          $env:GOARCH = "amd64"
+          go run ./cmd/genicon -out dist/lanpulse.ico
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Locate Inno Setup 6 compiler (pre-installed on windows-latest)
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            foreach ($cand in @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+
+          $distDir = (Resolve-Path "dist").Path
+          foreach ($arch in @("amd64", "arm64")) {
+            $binPath = Join-Path $distDir "lanpulse-windows-$arch.exe"
+            $icoPath = Join-Path $distDir "lanpulse.ico"
+            & $iscc `
+              "/DMyAppVersion=$appVer" `
+              "/DMyArch=$arch" `
+              "/DMyBinaryPath=$binPath" `
+              "/DMyIconPath=$icoPath" `
+              "/DMyOutputDir=$distDir" `
+              "installer\lanpulse.iss"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $files = @(
+            "lanpulse-windows-amd64.exe",
+            "lanpulse-windows-arm64.exe",
+            "LanPulse-Setup-$appVer-amd64.exe",
+            "LanPulse-Setup-$appVer-arm64.exe"
+          )
+          $sumLines = foreach ($f in $files) {
+            $h = (Get-FileHash -Path (Join-Path $distDir $f) -Algorithm SHA256).Hash.ToLower()
+            "$h  $f"
+          }
+          $sumLines | Set-Content -Encoding ASCII -Path (Join-Path $distDir "SHA256SUMS.txt")
+          Get-Content (Join-Path $distDir "SHA256SUMS.txt")
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: lanpulse-windows-binaries
           path: |
+            windows/dist/LanPulse-Setup-*.exe
             windows/dist/lanpulse-windows-amd64.exe
             windows/dist/lanpulse-windows-arm64.exe
             windows/dist/SHA256SUMS.txt
@@ -136,7 +190,7 @@ jobs:
           name: lanpulse-windows-binaries
           path: dist
 
-      - name: Attach Windows binaries and SHA256SUMS.txt to GitHub Release
+      - name: Attach Windows installers, binaries, and SHA256SUMS.txt to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -145,6 +199,7 @@ jobs:
             gh release create "$TAG" --title "LanPulse $TAG" --generate-notes
           fi
           gh release upload "$TAG" \
+            dist/LanPulse-Setup-*.exe \
             dist/lanpulse-windows-amd64.exe \
             dist/lanpulse-windows-arm64.exe \
             dist/SHA256SUMS.txt \
